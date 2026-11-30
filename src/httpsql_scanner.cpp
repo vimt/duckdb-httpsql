@@ -385,7 +385,17 @@ static unique_ptr<ArrowArrayStreamWrapper> DoProduceStream(HttpSQLBindData &bind
 	free(json_raw);
 	yyjson_mut_doc_free(jdoc);
 
-	auto resp = cat.http.PostStreaming("/api/query", body);
+	// DuckDB cancels a query (duckdb_interrupt from a client's ctx, Ctrl-C) by setting a flag on the
+	// ClientContext; the socket reads poll it, and closing the socket makes the server stop the query.
+	weak_ptr<ClientContext> weak_context = bind.context;
+	HttpSQLInterruptCheck interrupted = [weak_context]() {
+		auto context = weak_context.lock();
+		return !context || context->IsInterrupted();
+	};
+	auto resp = cat.http.PostStreaming("/api/query", body, interrupted);
+	if (resp.interrupted) {
+		throw InterruptException();
+	}
 	if (!resp.ok()) {
 		throw IOException("httpsql: POST /api/query failed (status %d): %s", resp.status_code,
 		                  resp.error.c_str());

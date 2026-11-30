@@ -21,6 +21,7 @@ void HttpSQLTableEntry::BindUpdateConstraints(Binder &, LogicalGet &, LogicalPro
 
 TableFunction HttpSQLTableEntry::GetScanFunction(ClientContext &context, unique_ptr<FunctionData> &bind_data) {
 	auto result = make_uniq<HttpSQLBindData>(*this);
+	result->context = context.shared_from_this();
 
 	// Collect column types and names from the catalog entry.
 	vector<LogicalType> types;

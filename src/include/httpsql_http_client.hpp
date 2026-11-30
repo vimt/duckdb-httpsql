@@ -1,4 +1,5 @@
 #pragma once
+#include <functional>
 #include <mutex>
 #include <memory>
 #include <string>
@@ -17,6 +18,10 @@ struct HttpResponse {
 
 class HttpSQLHttpClient; // forward declaration
 
+// Returns true once the query that owns a socket read has been cancelled.
+// Polled while waiting for bytes, so a cancel does not wait for the server to write.
+using HttpSQLInterruptCheck = std::function<bool()>;
+
 // ─── Streaming HTTP response body reader ──────────────────────────────────────
 //
 // Reads the HTTP response body incrementally from the socket.
@@ -29,7 +34,8 @@ class HttpSQLBodyStream {
 public:
 	HttpSQLBodyStream(HttpSQLHttpClient *client, int fd,
 	                  const char *buf_data, size_t buf_start, size_t buf_end,
-	                  bool is_chunked, int64_t content_length);
+	                  bool is_chunked, int64_t content_length,
+	                  int timeout_sec, HttpSQLInterruptCheck interrupted);
 	~HttpSQLBodyStream();
 
 	HttpSQLBodyStream(const HttpSQLBodyStream &) = delete;
@@ -44,6 +50,8 @@ public:
 private:
 	HttpSQLHttpClient *client_;
 	int fd_;
+	int timeout_sec_;
+	HttpSQLInterruptCheck interrupted_;
 	char buf_[8192];
 	size_t buf_start_, buf_end_;
 	bool buf_eof_ = false;
@@ -65,6 +73,7 @@ struct HttpStreamingResponse {
 	int status_code = 0;
 	std::unique_ptr<HttpSQLBodyStream> body;
 	std::string error;
+	bool interrupted = false;
 	bool ok() const { return status_code >= 200 && status_code < 300; }
 };
 
@@ -80,7 +89,7 @@ struct HttpStreamingResponse {
 // requests. On failure the request is retried on a fresh connection.
 class HttpSQLHttpClient {
 public:
-	// timeout_sec: SO_RCVTIMEO / SO_SNDTIMEO on each socket. 0 = no timeout.
+	// timeout_sec: longest wait with no bytes received (and SO_SNDTIMEO for sends). 0 = no limit.
 	explicit HttpSQLHttpClient(const std::string &base_url, int timeout_sec = 30);
 	~HttpSQLHttpClient();
 
@@ -90,7 +99,10 @@ public:
 	// Like Post but returns a streaming body reader instead of buffering the
 	// entire response. On non-2xx status the error body is read into
 	// HttpStreamingResponse::error and body is left null.
-	HttpStreamingResponse PostStreaming(const std::string &path, const std::string &body);
+	// interrupted is polled while waiting for the response and while reading the body; when it
+	// fires the connection is closed and resp.interrupted (or the body's LastError) reports it.
+	HttpStreamingResponse PostStreaming(const std::string &path, const std::string &body,
+	                                    const HttpSQLInterruptCheck &interrupted = nullptr);
 
 	// Called by HttpSQLBodyStream on destruction.
 	void ReleaseConn(int fd);
@@ -124,7 +136,8 @@ private:
 	HttpResponse DoRequestOnFd(int fd, const std::string &method, const std::string &path,
 	                           const std::string &body);
 	HttpStreamingResponse DoStreamingPostOnFd(int fd, const std::string &path,
-	                                          const std::string &body);
+	                                          const std::string &body,
+	                                          const HttpSQLInterruptCheck &interrupted);
 };
 
 } // namespace duckdb

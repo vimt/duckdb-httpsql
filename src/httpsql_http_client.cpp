@@ -3,11 +3,13 @@
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
 
 #include <cctype>
+#include <cerrno>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -45,16 +47,64 @@ static void ParseURL(const std::string &url, std::string &host, int &port) {
 	}
 }
 
+// ─── Interruptible receive ────────────────────────────────────────────────────
+//
+// DuckDB cancels a query only by setting a flag (ClientContext::Interrupt). A thread blocked in
+// recv() under SO_RCVTIMEO never looks at that flag, so a query whose server is slow to send its
+// first byte (a filtered full-table scan) could not be cancelled until the server wrote something
+// or the timeout fired. Waiting in short poll() slices lets the flag be checked; timeout_sec keeps
+// its old meaning of "longest wait with no bytes received".
+
+static constexpr int kRecvPollSliceMs = 200;
+static const char *const kInterruptedError = "query interrupted";
+
+static ssize_t RecvInterruptible(int fd, void *buf, size_t len, int timeout_sec,
+                                 const HttpSQLInterruptCheck *interrupted, std::string &error) {
+	int64_t idle_ms = 0;
+	while (true) {
+		if (interrupted && *interrupted && (*interrupted)()) {
+			error = kInterruptedError;
+			return -1;
+		}
+		struct pollfd pfd {};
+		pfd.fd = fd;
+		pfd.events = POLLIN;
+		int rc = poll(&pfd, 1, kRecvPollSliceMs);
+		if (rc < 0) {
+			if (errno == EINTR) continue;
+			error = std::string("poll() failed: ") + strerror(errno);
+			return -1;
+		}
+		if (rc == 0) {
+			idle_ms += kRecvPollSliceMs;
+			if (timeout_sec > 0 && idle_ms >= (int64_t)timeout_sec * 1000) {
+				error = "no data received for " + std::to_string(timeout_sec) + "s";
+				return -1;
+			}
+			continue;
+		}
+		ssize_t n = recv(fd, buf, len, 0);
+		if (n < 0) {
+			if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+			error = std::string("recv() failed: ") + strerror(errno);
+		}
+		return n;
+	}
+}
+
 // ─── Buffered reader (avoids one-syscall-per-byte) ───────────────────────────
 
 struct ConnReader {
 	int fd;
+	int timeout_sec = 0;
+	const HttpSQLInterruptCheck *interrupted = nullptr;
+	std::string error; // why the last Fill() failed; empty on a clean close
 	char buf[8192];
 	size_t start = 0, end = 0;
 	bool eof = false;
 
 	bool Fill() {
-		ssize_t n = recv(fd, buf, sizeof(buf), 0);
+		ssize_t n = RecvInterruptible(fd, buf, sizeof(buf), timeout_sec, interrupted, error);
 		if (n <= 0) { eof = true; return false; }
 		start = 0;
 		end = (size_t)n;
@@ -148,9 +198,9 @@ int HttpSQLHttpClient::NewConn() {
 		}
 	}
 
+	// Receives are bounded by RecvInterruptible, not SO_RCVTIMEO (see there).
 	if (timeout_sec_ > 0) {
 		struct timeval tv { timeout_sec_, 0 };
-		setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 		setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 	}
 	return fd;
@@ -212,8 +262,13 @@ HttpResponse HttpSQLHttpClient::DoRequestOnFd(int fd, const std::string &method,
 	// Read response headers
 	ConnReader reader;
 	reader.fd = fd;
+	reader.timeout_sec = timeout_sec_;
 	std::string status_line;
-	if (!reader.ReadLine(status_line)) { resp.error = "recv() failed on status line"; return resp; }
+	if (!reader.ReadLine(status_line)) {
+		resp.error = "recv() failed on status line";
+		if (!reader.error.empty()) resp.error += ": " + reader.error;
+		return resp;
+	}
 
 	// Parse status code: "HTTP/1.1 200 OK"
 	auto sp1 = status_line.find(' ');
@@ -304,8 +359,10 @@ HttpResponse HttpSQLHttpClient::Post(const std::string &path, const std::string 
 
 HttpSQLBodyStream::HttpSQLBodyStream(HttpSQLHttpClient *client, int fd,
                                      const char *buf_data, size_t buf_start, size_t buf_end,
-                                     bool is_chunked, int64_t content_length)
-    : client_(client), fd_(fd), buf_start_(buf_start), buf_end_(buf_end),
+                                     bool is_chunked, int64_t content_length,
+                                     int timeout_sec, HttpSQLInterruptCheck interrupted)
+    : client_(client), fd_(fd), timeout_sec_(timeout_sec), interrupted_(std::move(interrupted)),
+      buf_start_(buf_start), buf_end_(buf_end),
       is_chunked_(is_chunked), content_remaining_(content_length) {
 	memcpy(buf_, buf_data, buf_end);
 	if (!is_chunked_ && content_length == 0) {
@@ -327,9 +384,13 @@ bool HttpSQLBodyStream::FillBuf() {
 	if (buf_eof_) {
 		return false;
 	}
-	ssize_t n = recv(fd_, buf_, sizeof(buf_), 0);
+	std::string recv_error;
+	ssize_t n = RecvInterruptible(fd_, buf_, sizeof(buf_), timeout_sec_, &interrupted_, recv_error);
 	if (n <= 0) {
 		buf_eof_ = true;
+		if (error_.empty()) {
+			error_ = recv_error;
+		}
 		return false;
 	}
 	buf_start_ = 0;
@@ -363,7 +424,9 @@ bool HttpSQLBodyStream::AdvanceChunk() {
 	std::string line;
 	while (true) {
 		if (!ReadLine(line)) {
-			error_ = "connection closed while reading chunk header";
+			if (error_.empty()) {
+				error_ = "connection closed while reading chunk header";
+			}
 			return false;
 		}
 		// Strip chunk extensions (after ';')
@@ -391,7 +454,9 @@ bool HttpSQLBodyStream::ReadRaw(void *dst, size_t n) {
 	auto *out = static_cast<uint8_t *>(dst);
 	while (n > 0) {
 		if (buf_start_ >= buf_end_ && !FillBuf()) {
-			error_ = "connection closed unexpectedly";
+			if (error_.empty()) {
+				error_ = "connection closed unexpectedly";
+			}
 			return false;
 		}
 		size_t avail = std::min(n, buf_end_ - buf_start_);
@@ -465,7 +530,8 @@ bool HttpSQLBodyStream::ReadExact(void *dst, size_t n) {
 // Sends the POST request and reads response headers. On 2xx: returns a
 // streaming body reader. On non-2xx: reads the error body into resp.error.
 HttpStreamingResponse HttpSQLHttpClient::DoStreamingPostOnFd(int fd, const std::string &path,
-                                                              const std::string &body) {
+                                                              const std::string &body,
+                                                              const HttpSQLInterruptCheck &interrupted) {
 	HttpStreamingResponse resp;
 
 	// Build and send request (identical to DoRequestOnFd)
@@ -491,13 +557,20 @@ HttpStreamingResponse HttpSQLHttpClient::DoStreamingPostOnFd(int fd, const std::
 		sent += n;
 	}
 
-	// Read response status + headers via ConnReader
+	// Read response status + headers via ConnReader. The server sends headers together with its
+	// first row, so this is where a slow query waits longest.
 	ConnReader reader;
 	reader.fd = fd;
+	reader.timeout_sec = timeout_sec_;
+	reader.interrupted = &interrupted;
 
 	std::string status_line;
 	if (!reader.ReadLine(status_line)) {
 		resp.error = "recv() failed on status line";
+		if (!reader.error.empty()) {
+			resp.error += ": " + reader.error;
+		}
+		resp.interrupted = reader.error == kInterruptedError;
 		return resp;
 	}
 
@@ -537,7 +610,8 @@ HttpStreamingResponse HttpSQLHttpClient::DoStreamingPostOnFd(int fd, const std::
 		// Hand off the socket + buffered bytes to the streaming body reader.
 		resp.body.reset(new HttpSQLBodyStream(this, fd,
 		                                      reader.buf, reader.start, reader.end,
-		                                      is_chunked, content_length));
+		                                      is_chunked, content_length,
+		                                      timeout_sec_, interrupted));
 	} else {
 		// Non-2xx: read full error body for diagnostics, then close the fd.
 		HttpResponse tmp;
@@ -570,7 +644,8 @@ HttpStreamingResponse HttpSQLHttpClient::DoStreamingPostOnFd(int fd, const std::
 }
 
 HttpStreamingResponse HttpSQLHttpClient::PostStreaming(const std::string &path,
-                                                       const std::string &body) {
+                                                       const std::string &body,
+                                                       const HttpSQLInterruptCheck &interrupted) {
 	for (int attempt = 0; attempt < 2; attempt++) {
 		int fd = (attempt == 0) ? AcquireConn() : NewConn();
 		if (fd < 0) {
@@ -578,9 +653,14 @@ HttpStreamingResponse HttpSQLHttpClient::PostStreaming(const std::string &path,
 			r.error = "failed to connect to " + host_ + ":" + std::to_string(port_);
 			return r;
 		}
-		auto resp = DoStreamingPostOnFd(fd, path, body);
+		auto resp = DoStreamingPostOnFd(fd, path, body, interrupted);
 		if (resp.status_code > 0) {
 			// fd ownership transferred to HttpSQLBodyStream (or already closed on error)
+			return resp;
+		}
+		if (resp.interrupted) {
+			// Closing the socket is what tells the server to stop the query; do not retry.
+			CloseConn(fd);
 			return resp;
 		}
 		// status_code == 0 means send/recv failed — connection was stale

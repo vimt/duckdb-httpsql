@@ -49,6 +49,9 @@ struct HttpSQLBindData : public ArrowScanFunctionData {
 	// HAVING clause captured from parent LogicalFilter after agg rewrite.
 	string having_clause;
 
+	// The context that bound this scan; its interrupt flag cancels the HTTP reads.
+	weak_ptr<ClientContext> context;
+
 	unique_ptr<FunctionData> Copy() const override {
 		throw NotImplementedException("HttpSQLBindData copy not supported");
 	}
