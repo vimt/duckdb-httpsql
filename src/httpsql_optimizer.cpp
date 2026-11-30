@@ -1,5 +1,6 @@
 #include "httpsql_optimizer.hpp"
 #include "httpsql_scanner.hpp"
+#include "httpsql_table_entry.hpp"
 
 #include "duckdb/common/arrow/arrow_converter.hpp"
 #include "duckdb/function/table/arrow.hpp"
@@ -10,6 +11,8 @@
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/column_binding_map.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/planner/logical_operator_visitor.hpp"
+#include "duckdb/parser/constraints/not_null_constraint.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
@@ -47,96 +50,124 @@ static string WriteIdentifier(const string &col) {
 	return "`" + col + "`";
 }
 
-static string ResolveToColumnName(ColumnBinding binding, LogicalOperator &start_op) {
+// Finds the physical column behind a binding by walking down through projections to the Get.
+static bool ResolveToColumn(ColumnBinding binding, LogicalOperator &start_op, string &name, bool &nullable) {
 	LogicalOperator *cur = &start_op;
 	while (cur) {
 		if (cur->type == LogicalOperatorType::LOGICAL_GET) {
 			auto &get = cur->Cast<LogicalGet>();
-			if (binding.table_index != get.table_index) return "";
+			if (binding.table_index != get.table_index) return false;
 			auto &col_ids = get.GetColumnIds();
-			if (binding.column_index >= col_ids.size()) return "";
+			if (binding.column_index >= col_ids.size()) return false;
 			auto &ci = col_ids[binding.column_index];
-			if (ci.IsRowIdColumn() || ci.GetPrimaryIndex() >= get.names.size()) return "";
-			return get.names[ci.GetPrimaryIndex()].GetIdentifierName();
+			if (ci.IsRowIdColumn() || ci.GetPrimaryIndex() >= get.names.size()) return false;
+			name = get.names[ci.GetPrimaryIndex()].GetIdentifierName();
+			nullable = true;
+			if (IsHttpSQLScan(get)) {
+				for (auto &constraint : get.bind_data->Cast<HttpSQLBindData>().table.GetConstraints()) {
+					if (constraint->type == ConstraintType::NOT_NULL &&
+					    constraint->Cast<NotNullConstraint>().index.index == ci.GetPrimaryIndex()) {
+						nullable = false;
+					}
+				}
+			}
+			return true;
 		}
 		if (cur->type == LogicalOperatorType::LOGICAL_PROJECTION) {
 			auto &proj = cur->Cast<LogicalProjection>();
 			if (proj.table_index == binding.table_index) {
-				if (binding.column_index >= proj.expressions.size()) return "";
+				if (binding.column_index >= proj.expressions.size()) return false;
 				auto *expr = proj.expressions[binding.column_index].get();
-				if (expr->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) return "";
+				if (expr->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) return false;
 				binding = reinterpret_cast<BoundColumnRefExpression *>(expr)->Binding();
 			}
 		}
 		if (cur->children.empty()) break;
 		cur = cur->children[0].get();
 	}
-	return "";
+	return false;
 }
 
+// Returns "" when any key cannot be expressed in MySQL with the same ordering as DuckDB.
 static string BuildOrderClause(const vector<BoundOrderByNode> &orders, LogicalOperator &child_of_sort) {
 	string parts;
 	for (auto &node : orders) {
 		if (node.expression->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) return "";
+		if (node.type != OrderType::ASCENDING && node.type != OrderType::DESCENDING) return "";
+		if (node.null_order != OrderByNullType::NULLS_FIRST && node.null_order != OrderByNullType::NULLS_LAST) return "";
 		auto &col_ref = node.expression->Cast<BoundColumnRefExpression>();
-		string col_name = ResolveToColumnName(col_ref.Binding(), child_of_sort);
-		if (col_name.empty()) return "";
+		string col_name;
+		bool nullable;
+		if (!ResolveToColumn(col_ref.Binding(), child_of_sort, col_name, nullable)) return "";
+		string col = WriteIdentifier(col_name);
+		bool asc = node.type == OrderType::ASCENDING;
+		bool want_nulls_first = node.null_order == OrderByNullType::NULLS_FIRST;
 		if (!parts.empty()) parts += ", ";
-		parts += WriteIdentifier(col_name);
-		parts += (node.type == OrderType::DESCENDING) ? " DESC" : " ASC";
+		// MySQL sorts NULL as the smallest value (first under ASC, last under DESC). A per-shard
+		// top-N sorted the other way keeps the wrong rows, so put NULLs where DuckDB wants them.
+		if (nullable && asc != want_nulls_first) {
+			parts += col + (want_nulls_first ? " IS NULL DESC, " : " IS NULL ASC, ");
+		}
+		parts += col + (asc ? " ASC" : " DESC");
 	}
 	return parts.empty() ? "" : " ORDER BY " + parts;
 }
 
+// The server runs the pushed query on every shard separately (UNION ALL of per-table SELECTs) and
+// DuckDB keeps its own LIMIT/OFFSET above the scan. Pushing OFFSET skips rows on every shard and then
+// again in DuckDB, so each shard gets LIMIT limit+offset instead, which still covers the global cut.
+static string ShardLimitClause(idx_t limit, idx_t offset) {
+	if (limit == NumericLimits<idx_t>::Maximum() || offset > NumericLimits<idx_t>::Maximum() - limit) return "";
+	return " LIMIT " + to_string(limit + offset);
+}
+
+// LIMIT is only pushed together with an ORDER BY the server can reproduce (or with no ORDER BY at
+// all): a per-shard LIMIT under a sort the server did not apply keeps arbitrary rows.
+static void PushOrderedLimit(LogicalGet &get, const vector<BoundOrderByNode> *orders, LogicalOperator &child_of_sort,
+                             const string &limit_clause) {
+	if (!IsHttpSQLScan(get)) return;
+	string order_clause;
+	if (orders) {
+		order_clause = BuildOrderClause(*orders, child_of_sort);
+		if (order_clause.empty()) return;
+	}
+	auto &bd = get.bind_data->Cast<HttpSQLBindData>();
+	bd.order_clause = order_clause;
+	bd.limit_clause = limit_clause;
+}
+
 static void HandleLimit(LogicalLimit &limit) {
-	if (limit.limit_val.Type() != LimitNodeType::CONSTANT_VALUE &&
-	    limit.limit_val.Type() != LimitNodeType::UNSET) return;
-	if (limit.offset_val.Type() != LimitNodeType::CONSTANT_VALUE &&
-	    limit.offset_val.Type() != LimitNodeType::UNSET) return;
+	if (limit.limit_val.Type() != LimitNodeType::CONSTANT_VALUE) return;
+	idx_t offset = 0;
+	if (limit.offset_val.Type() == LimitNodeType::CONSTANT_VALUE) {
+		offset = limit.offset_val.GetConstantValue();
+	} else if (limit.offset_val.Type() != LimitNodeType::UNSET) {
+		return;
+	}
+	string limit_clause = ShardLimitClause(limit.limit_val.GetConstantValue(), offset);
+	if (limit_clause.empty()) return;
 
 	D_ASSERT(!limit.children.empty());
 	LogicalOperator &child = SkipProjections(*limit.children[0]);
-
 	if (child.type == LogicalOperatorType::LOGICAL_GET) {
-		auto &get = child.Cast<LogicalGet>();
-		if (!IsHttpSQLScan(get)) return;
-		auto &bd = get.bind_data->Cast<HttpSQLBindData>();
-		if (limit.limit_val.Type() == LimitNodeType::CONSTANT_VALUE)
-			bd.limit_clause = " LIMIT " + to_string(limit.limit_val.GetConstantValue());
-		if (limit.offset_val.Type() == LimitNodeType::CONSTANT_VALUE)
-			bd.limit_clause += " OFFSET " + to_string(limit.offset_val.GetConstantValue());
+		PushOrderedLimit(child.Cast<LogicalGet>(), nullptr, child, limit_clause);
 		return;
 	}
-
 	if (child.type == LogicalOperatorType::LOGICAL_ORDER_BY) {
 		auto &order_op = child.Cast<LogicalOrder>();
 		LogicalOperator &order_child = SkipProjections(*order_op.children[0]);
 		if (order_child.type != LogicalOperatorType::LOGICAL_GET) return;
-		auto &get = order_child.Cast<LogicalGet>();
-		if (!IsHttpSQLScan(get)) return;
-		auto &bd = get.bind_data->Cast<HttpSQLBindData>();
-		string order_clause = BuildOrderClause(order_op.orders, *order_op.children[0]);
-		if (!order_clause.empty()) bd.order_clause = order_clause;
-		if (limit.limit_val.Type() == LimitNodeType::CONSTANT_VALUE)
-			bd.limit_clause = " LIMIT " + to_string(limit.limit_val.GetConstantValue());
-		if (limit.offset_val.Type() == LimitNodeType::CONSTANT_VALUE)
-			bd.limit_clause += " OFFSET " + to_string(limit.offset_val.GetConstantValue());
+		PushOrderedLimit(order_child.Cast<LogicalGet>(), &order_op.orders, *order_op.children[0], limit_clause);
 	}
 }
 
 static void HandleTopN(LogicalTopN &top_n) {
 	D_ASSERT(!top_n.children.empty());
+	string limit_clause = ShardLimitClause(top_n.limit, top_n.offset);
+	if (limit_clause.empty()) return;
 	LogicalOperator &child = SkipProjections(*top_n.children[0]);
 	if (child.type != LogicalOperatorType::LOGICAL_GET) return;
-	auto &get = child.Cast<LogicalGet>();
-	if (!IsHttpSQLScan(get)) return;
-	auto &bd = get.bind_data->Cast<HttpSQLBindData>();
-	string order_clause = BuildOrderClause(top_n.orders, *top_n.children[0]);
-	if (!order_clause.empty()) bd.order_clause = order_clause;
-	if (top_n.limit != NumericLimits<idx_t>::Maximum())
-		bd.limit_clause = " LIMIT " + to_string(top_n.limit);
-	if (top_n.offset > 0)
-		bd.limit_clause += " OFFSET " + to_string(top_n.offset);
+	PushOrderedLimit(child.Cast<LogicalGet>(), &top_n.orders, *top_n.children[0], limit_clause);
 }
 
 static void RemapExpressionBindings(Expression &expr, const column_binding_map_t<ColumnBinding> &remap) {
@@ -151,7 +182,11 @@ static void RemapExpressionBindings(Expression &expr, const column_binding_map_t
 }
 
 static void RemapOperatorBindings(LogicalOperator &op, const column_binding_map_t<ColumnBinding> &remap) {
-	for (auto &expr : op.expressions) RemapExpressionBindings(*expr, remap);
+	// op.expressions alone misses LogicalComparisonJoin::conditions, aggregate groups, etc.; a join ON the
+	// pushed-down aggregate's group column kept the stale binding and DuckDB failed in ColumnBindingResolver.
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
+		RemapExpressionBindings(**expr, remap);
+	});
 }
 
 // ─── Expression → SQL (for capturing parent LogicalFilter WHERE) ─────────────
@@ -537,153 +572,6 @@ static column_binding_map_t<ColumnBinding> TryHandleAggregate(OptimizerExtension
 		op = std::move(proj);
 	}
 	return remap;
-}
-
-// ─── HAVING pushdown ─────────────────────────────────────────────────────────
-// After agg-pushdown rewrites the LogicalAggregate, a LogicalFilter sitting
-// above it may contain HAVING-style predicates referencing aggregate output
-// columns (e.g. COUNT(*) > 2).  Those aggregate columns have been rewritten to
-// BoundColumnRefExpression(agg.aggregate_index, ProjectionIndex(i)) or wrapped
-// in a CAST projection.  We resolve them back to the agg SQL expression that
-// the server will compute (e.g. "COUNT(*)") and push the predicate as a HAVING
-// clause, removing the LogicalFilter node.
-//
-// Only simple column-ref comparisons against constants are handled; complex
-// predicates fall through and remain as a DuckDB-side filter.
-static void TryHandleHaving(unique_ptr<LogicalOperator> &op) {
-	if (op->type != LogicalOperatorType::LOGICAL_FILTER) return;
-	if (op->children.empty()) return;
-
-	// Find the aggregate rewritten below (may be wrapped in a projection).
-	LogicalOperator *proj = nullptr;
-	LogicalOperator *below = op->children[0].get();
-	while (below->type == LogicalOperatorType::LOGICAL_PROJECTION) {
-		proj = below;
-		if (below->children.empty()) return;
-		below = below->children[0].get();
-	}
-	if (below->type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) return;
-	auto &agg = below->Cast<LogicalAggregate>();
-
-	// Find the Get node under the aggregate.
-	if (agg.children.empty()) return;
-	LogicalOperator &get_candidate = SkipProjections(*agg.children[0]);
-	if (get_candidate.type != LogicalOperatorType::LOGICAL_GET) return;
-	auto &get = get_candidate.Cast<LogicalGet>();
-	if (!IsHttpSQLScan(get)) return;
-	auto &bind_data = get.bind_data->Cast<HttpSQLBindData>();
-	if (!bind_data.agg_pushdown) return; // agg not pushed down
-
-	// Build a mapping from agg output ColumnBinding → sql_expr.
-	// group columns → sql_expr from pushdown output_cols[0..num_groups-1]
-	// agg columns   → sql_expr from pushdown output_cols[num_groups..]
-	// The LogicalProjection inserted for COUNT-rewrite has its own bindings;
-	// we handle both with-projection and without-projection cases.
-	auto &pd = *bind_data.agg_pushdown;
-	idx_t num_groups = agg.groups.size();
-	idx_t num_aggs = agg.expressions.size();
-
-	// Resolve a ColumnBinding to a HAVING sql fragment, or return "".
-	auto binding_to_sql = [&](ColumnBinding b) -> string {
-		if (proj) {
-			// CAST projection: proj.table_index → agg column bindings
-			if (b.table_index == proj->Cast<LogicalProjection>().table_index) {
-				idx_t ci = b.column_index.GetIndex();
-				if (ci < proj->expressions.size()) {
-					auto &e = *proj->expressions[ci];
-					// Unwrap cast if present.
-					ColumnBinding inner_b;
-					if (BoundCastExpression::IsCast(e)) {
-						auto &fe = e.Cast<BoundFunctionExpression>();
-						auto &child = BoundCastExpression::Child(fe);
-						if (child.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) return "";
-						inner_b = child.Cast<BoundColumnRefExpression>().Binding();
-					} else if (e.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-						inner_b = e.Cast<BoundColumnRefExpression>().Binding();
-					} else return "";
-					b = inner_b;
-				}
-			}
-		}
-		if (b.table_index == agg.group_index) {
-			idx_t i = b.column_index.GetIndex();
-			if (i < num_groups) return pd.output_cols[i].sql_expr;
-		}
-		if (b.table_index == agg.aggregate_index) {
-			idx_t i = b.column_index.GetIndex();
-			if (i < num_aggs) return pd.output_cols[num_groups + i].sql_expr;
-		}
-		return "";
-	};
-
-	// Try to translate each filter expression to a HAVING fragment.
-	// Only handle simple: col_ref OP constant. Complex exprs stay as-is.
-	vector<idx_t> absorbed_idxs;
-	vector<string> having_parts;
-
-	for (idx_t ei = 0; ei < op->expressions.size(); ei++) {
-		auto &expr = *op->expressions[ei];
-		if (!BoundComparisonExpression::IsComparison(expr)) continue;
-		auto &cmp = expr.Cast<BoundFunctionExpression>();
-		auto &left  = BoundComparisonExpression::Left(cmp);
-		auto &right = BoundComparisonExpression::Right(cmp);
-
-		// left must be a column ref, right must be constant (or vice versa).
-		const Expression *col_expr = nullptr;
-		const BoundConstantExpression *const_expr = nullptr;
-		ExpressionType et = expr.GetExpressionType();
-
-		if (left.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
-		    right.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
-			col_expr   = &left;
-			const_expr = &right.Cast<BoundConstantExpression>();
-		} else if (right.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
-		           left.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
-			col_expr   = &right;
-			const_expr = &left.Cast<BoundConstantExpression>();
-			// flip comparison
-			et = FlipComparisonExpression(et);
-		} else continue;
-
-		string agg_sql = binding_to_sql(col_expr->Cast<BoundColumnRefExpression>().Binding());
-		if (agg_sql.empty()) continue;
-
-		string op_str;
-		switch (et) {
-		case ExpressionType::COMPARE_EQUAL:                op_str = "="; break;
-		case ExpressionType::COMPARE_NOTEQUAL:             op_str = "!="; break;
-		case ExpressionType::COMPARE_LESSTHAN:             op_str = "<"; break;
-		case ExpressionType::COMPARE_GREATERTHAN:          op_str = ">"; break;
-		case ExpressionType::COMPARE_LESSTHANOREQUALTO:    op_str = "<="; break;
-		case ExpressionType::COMPARE_GREATERTHANOREQUALTO: op_str = ">="; break;
-		default: continue;
-		}
-
-		string val = ValueToSQL(const_expr->GetValue());
-		if (val.empty()) continue;
-
-		having_parts.push_back(agg_sql + " " + op_str + " " + val);
-		absorbed_idxs.push_back(ei);
-	}
-
-	if (having_parts.empty()) return;
-
-	// Append to bind_data.having_clause.
-	string new_having = StringUtil::Join(having_parts, " AND ");
-	if (bind_data.having_clause.empty()) {
-		bind_data.having_clause = new_having;
-	} else {
-		bind_data.having_clause = "(" + bind_data.having_clause + ") AND (" + new_having + ")";
-	}
-
-	// Remove absorbed expressions from the LogicalFilter.
-	for (idx_t i = absorbed_idxs.size(); i-- > 0;) {
-		op->expressions.erase(op->expressions.begin() + absorbed_idxs[i]);
-	}
-	// If all expressions were absorbed, bypass the LogicalFilter node.
-	if (op->expressions.empty()) {
-		op = std::move(op->children[0]);
-	}
 }
 
 static column_binding_map_t<ColumnBinding> OptimizePlan(OptimizerExtensionInput &input,

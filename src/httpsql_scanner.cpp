@@ -374,9 +374,6 @@ static unique_ptr<ArrowArrayStreamWrapper> DoProduceStream(HttpSQLBindData &bind
 			}
 			yyjson_mut_obj_add_strcpy(jdoc, jroot, "agg_group_by", group_by.c_str());
 		}
-		if (!bind.having_clause.empty()) {
-			yyjson_mut_obj_add_strcpy(jdoc, jroot, "having", bind.having_clause.c_str());
-		}
 	}
 
 	size_t json_len = 0;

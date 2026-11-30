@@ -46,8 +46,6 @@ struct HttpSQLBindData : public ArrowScanFunctionData {
 	string agg_where_clause;
 	// WHERE captured from parent LogicalFilter
 	string pre_filter_where;
-	// HAVING clause captured from parent LogicalFilter after agg rewrite.
-	string having_clause;
 
 	// The context that bound this scan; its interrupt flag cancels the HTTP reads.
 	weak_ptr<ClientContext> context;
