@@ -53,7 +53,7 @@ static LogicalType DuckDBTypeToLogical(const string &type) {
 
 struct TableParseResult {
 	string name;
-	vector<ColumnInfo> columns;
+	vector<HttpSQLColumnInfo> columns;
 	int64_t row_estimate = 0;
 };
 
@@ -80,7 +80,7 @@ static vector<TableParseResult> ParseTablesJSON(const string &json) {
 			yyjson_val *cobj;
 			yyjson_arr_foreach(cols, cidx, cmax, cobj) {
 				if (!yyjson_is_obj(cobj)) continue;
-				ColumnInfo col;
+				HttpSQLColumnInfo col;
 				auto *cname       = yyjson_obj_get(cobj, "name");
 				auto *nullable    = yyjson_obj_get(cobj, "nullable");
 				auto *duckdb_type = yyjson_obj_get(cobj, "duckdb_type");
