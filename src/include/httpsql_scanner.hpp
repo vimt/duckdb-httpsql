@@ -58,10 +58,25 @@ struct HttpSQLBindData : public ArrowScanFunctionData {
 	}
 };
 
+// SET httpsql_max_in_list_size = N: IN lists longer than N are pushed to MySQL as a [min, max] range
+// (columns with portable ordering only, otherwise the IN is not pushed). 0 pushes every IN as a range.
+static constexpr const char *HTTPSQL_MAX_IN_LIST_SIZE_SETTING = "httpsql_max_in_list_size";
+static constexpr idx_t HTTPSQL_DEFAULT_MAX_IN_LIST_SIZE = 1000;
+// SET httpsql_assume_binary_collation = true: the server's string columns order like DuckDB VARCHAR (byte
+// order, no space padding), so string ranges may be pushed. Off by default: under *_ci collations or
+// utf8mb4_bin's PAD SPACE a pushed string range can drop rows.
+static constexpr const char *HTTPSQL_ASSUME_BINARY_COLLATION_SETTING = "httpsql_assume_binary_collation";
+
+struct HttpSQLFilterSettings {
+	idx_t max_in_list_size = HTTPSQL_DEFAULT_MAX_IN_LIST_SIZE;
+	bool assume_binary_collation = false;
+};
+HttpSQLFilterSettings HttpSQLGetFilterSettings(optional_ptr<ClientContext> context);
+
 // Build a SQL WHERE clause from a LogicalGet's table_filters before they are
 // invalidated by the agg-pushdown column rewrite.
 string HttpSQLBuildWhereFromTableFilters(const TableFilterSet &filters, const vector<ColumnIndex> &column_ids,
-                                          const vector<string> &names);
+                                          const vector<string> &names, const HttpSQLFilterSettings &settings);
 
 TableFunction CreateHttpSQLScanFunction();
 

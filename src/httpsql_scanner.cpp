@@ -22,6 +22,9 @@
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/filter/table_filter_functions.hpp"
+#include "duckdb/storage/table_storage_info.hpp"
+#include "duckdb/function/scalar/tablefilter_functions.hpp"
 
 using namespace duckdb_yyjson;
 
@@ -73,7 +76,7 @@ static string TransformConstant(const Value &val) {
 	case LogicalTypeId::DOUBLE:
 		return val.ToString();
 	default:
-		return "'" + StringUtil::Replace(val.ToString(), "'", "\\'") + "'";
+		return "'" + StringUtil::Replace(StringUtil::Replace(val.ToString(), "\\", "\\\\"), "'", "\\'") + "'";
 	}
 }
 
@@ -96,13 +99,37 @@ static string TransformComparison(ExpressionType type) {
 	}
 }
 
-static string TransformFilter(const string &col, const TableFilter &filter);
+// Options that shape how a table filter is rendered as MySQL SQL.
+struct FilterSQLOptions {
+	HttpSQLFilterSettings settings;
+	// Inside optional_filter / selectivity_optional_filter: filters DuckDB derived itself (IN lists, join
+	// runtime filters). The arrow scan does not re-apply pushed filters, so what MySQL returns must be a
+	// superset of the rows DuckDB would keep.
+	bool optional = false;
+};
+
+HttpSQLFilterSettings HttpSQLGetFilterSettings(optional_ptr<ClientContext> context) {
+	HttpSQLFilterSettings result;
+	if (!context) {
+		return result;
+	}
+	Value v;
+	if (context->TryGetCurrentSetting(HTTPSQL_MAX_IN_LIST_SIZE_SETTING, v) && !v.IsNull()) {
+		result.max_in_list_size = v.GetValue<uint64_t>();
+	}
+	if (context->TryGetCurrentSetting(HTTPSQL_ASSUME_BINARY_COLLATION_SETTING, v) && !v.IsNull()) {
+		result.assume_binary_collation = v.GetValue<bool>();
+	}
+	return result;
+}
+
+static string TransformFilter(const string &col, const TableFilter &filter, const FilterSQLOptions &opts);
 
 static string CreateExpression(const string &col, const vector<unique_ptr<TableFilter>> &filters,
-                               const string &op) {
+                               const string &op, const FilterSQLOptions &opts) {
 	vector<string> parts;
 	for (auto &f : filters) {
-		auto s = TransformFilter(col, *f);
+		auto s = TransformFilter(col, *f, opts);
 		if (!s.empty()) {
 			parts.push_back(s);
 		}
@@ -113,34 +140,137 @@ static string CreateExpression(const string &col, const vector<unique_ptr<TableF
 	return "(" + StringUtil::Join(parts, " " + op + " ") + ")";
 }
 
+// Constants whose MySQL ordering matches DuckDB's. Strings only with httpsql_assume_binary_collation:
+// *_ci collations fold case ('B' <= x <= 'a' is empty there) and utf8mb4_bin pads with spaces
+// ('a\t' < 'a'). FLOAT/DOUBLE are out
+// too: the server may expose a wide MySQL DECIMAL as DOUBLE, and MySQL then compares the exact decimal.
+static bool HasPortableOrdering(const LogicalType &type, const FilterSQLOptions &opts) {
+	if (type.HasAlias()) {
+		return false;
+	}
+	switch (type.id()) {
+	case LogicalTypeId::VARCHAR:
+		return opts.settings.assume_binary_collation;
+	case LogicalTypeId::TINYINT:
+	case LogicalTypeId::SMALLINT:
+	case LogicalTypeId::INTEGER:
+	case LogicalTypeId::BIGINT:
+	case LogicalTypeId::UTINYINT:
+	case LogicalTypeId::USMALLINT:
+	case LogicalTypeId::UINTEGER:
+	case LogicalTypeId::UBIGINT:
+	case LogicalTypeId::HUGEINT:
+	case LogicalTypeId::UHUGEINT:
+	case LogicalTypeId::DECIMAL:
+	case LogicalTypeId::DATE:
+	case LogicalTypeId::TIMESTAMP:
+		return true;
+	default:
+		return false;
+	}
+}
+
+// Constants TransformConstant renders as a literal MySQL compares the same way for equality (strings may
+// match more rows under a *_ci collation, never fewer). BLOB, UUID, TIMESTAMP WITH TIME ZONE … are not.
+static bool HasPortableLiteral(const LogicalType &type, const FilterSQLOptions &opts) {
+	if (type.HasAlias()) {
+		return false; // JSON is an aliased VARCHAR; MySQL compares a JSON column with a string as a JSON string
+	}
+	return HasPortableOrdering(type, opts) || type.id() == LogicalTypeId::VARCHAR || type.id() == LogicalTypeId::BOOLEAN;
+}
+
+// A constant that renders as a MySQL literal with the same value: a NUL byte would cut the request's
+// JSON string short, and infinite dates/timestamps have no MySQL form.
+static bool IsPushableConstant(const Value &v, const FilterSQLOptions &opts) {
+	if (v.IsNull() || !HasPortableLiteral(v.type(), opts)) {
+		return false;
+	}
+	switch (v.type().id()) {
+	case LogicalTypeId::VARCHAR:
+		return StringValue::Get(v).find('\0') == string::npos;
+	case LogicalTypeId::DATE:
+		return Value::IsFinite(v.GetValue<date_t>());
+	case LogicalTypeId::TIMESTAMP:
+		return Value::IsFinite(v.GetValue<timestamp_t>());
+	default:
+		return true;
+	}
+}
+
+// For an optional comparison operand: constants must render exactly, columns must have a portable type.
+static bool IsPortableOperand(const Expression &expr, bool need_ordering, const FilterSQLOptions &opts) {
+	auto portable_type = [&](const LogicalType &type) {
+		return need_ordering ? HasPortableOrdering(type, opts) : HasPortableLiteral(type, opts);
+	};
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+		auto &v = expr.Cast<BoundConstantExpression>().GetValue();
+		return IsPushableConstant(v, opts) && portable_type(v.type());
+	}
+	return portable_type(expr.GetReturnType());
+}
+
+static bool IsOptionalFilterWrapper(const Expression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	auto fname = expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName();
+	return fname == TableFilterOptionalFun::Name || fname == TableFilterSelectivityOptionalFun::Name;
+}
+
+static bool IsColumnRef(const Expression &expr) {
+	auto cls = expr.GetExpressionClass();
+	return cls == ExpressionClass::BOUND_REF || cls == ExpressionClass::BOUND_COLUMN_REF;
+}
+
+// col IN (c1, ...): children[0] must be the bare column (a cast around it changes the comparison
+// semantics, so it is not pushed) and the rest non-NULL constants.
+static string InListToSQL(const BoundOperatorExpression &in_expr, const string &col, const FilterSQLOptions &opts) {
+	auto &children = in_expr.GetChildren();
+	if (children.size() < 2 || !IsColumnRef(*children[0]) || !HasPortableLiteral(children[0]->GetReturnType(), opts)) {
+		return "";
+	}
+	vector<Value> values;
+	for (idx_t i = 1; i < children.size(); i++) {
+		if (children[i]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+			return "";
+		}
+		auto &v = children[i]->Cast<BoundConstantExpression>().GetValue();
+		if (!IsPushableConstant(v, opts)) {
+			return "";
+		}
+		values.push_back(v);
+	}
+	if (values.size() > opts.settings.max_in_list_size) {
+		if (!HasPortableOrdering(values[0].type(), opts)) {
+			return "";
+		}
+		Value min_v = values[0], max_v = values[0];
+		for (auto &v : values) {
+			if (v < min_v) min_v = v;
+			if (v > max_v) max_v = v;
+		}
+		return "(" + col + " >= " + TransformConstant(min_v) + " AND " + col + " <= " + TransformConstant(max_v) + ")";
+	}
+	vector<string> parts;
+	for (auto &v : values) {
+		parts.push_back(TransformConstant(v));
+	}
+	return col + " IN (" + StringUtil::Join(parts, ",") + ")";
+}
+
 // Convert an ExpressionFilter's expression tree to a SQL fragment.
 // The column is referenced inside the tree as BoundReferenceExpression(0);
 // we substitute the actual column name passed in `col`.
-// ValueToSQL and ComparisonOpToSQL are defined later in this file;
-// forward-declared here via the lambda wrapper.
-static string ExprFilterToSQL(const Expression &expr, const string &col) {
+static string ExprFilterToSQL(const Expression &expr, const string &col, const FilterSQLOptions &opts) {
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::BOUND_COLUMN_REF:
 	case ExpressionClass::BOUND_REF:
 		return col;
-	case ExpressionClass::BOUND_CONSTANT: {
-		auto &v = expr.Cast<BoundConstantExpression>().GetValue();
-		if (v.IsNull()) return "NULL";
-		switch (v.type().id()) {
-		case LogicalTypeId::BOOLEAN: return v.GetValue<bool>() ? "1" : "0";
-		case LogicalTypeId::TINYINT: case LogicalTypeId::SMALLINT:
-		case LogicalTypeId::INTEGER: case LogicalTypeId::BIGINT:
-		case LogicalTypeId::UTINYINT: case LogicalTypeId::USMALLINT:
-		case LogicalTypeId::UINTEGER: case LogicalTypeId::UBIGINT:
-		case LogicalTypeId::FLOAT: case LogicalTypeId::DOUBLE:
-			return v.ToString();
-		default:
-			return "'" + StringUtil::Replace(v.ToString(), "'", "\\'") + "'";
-		}
-	}
+	case ExpressionClass::BOUND_CONSTANT:
+		return TransformConstant(expr.Cast<BoundConstantExpression>().GetValue());
 	case ExpressionClass::BOUND_FUNCTION: {
+		auto &func = expr.Cast<BoundFunctionExpression>();
 		if (BoundComparisonExpression::IsComparison(expr)) {
-			auto &cmp = expr.Cast<BoundFunctionExpression>();
 			auto et = expr.GetExpressionType();
 			string op;
 			switch (et) {
@@ -152,23 +282,53 @@ static string ExprFilterToSQL(const Expression &expr, const string &col) {
 			case ExpressionType::COMPARE_GREATERTHANOREQUALTO: op = ">="; break;
 			default: return "";
 			}
-			string left  = ExprFilterToSQL(BoundComparisonExpression::Left(cmp), col);
-			string right = ExprFilterToSQL(BoundComparisonExpression::Right(cmp), col);
+			auto &left_expr = BoundComparisonExpression::Left(func);
+			auto &right_expr = BoundComparisonExpression::Right(func);
+			if (opts.optional) {
+				bool need_ordering = et != ExpressionType::COMPARE_EQUAL;
+				if (!IsPortableOperand(left_expr, need_ordering, opts) ||
+				    !IsPortableOperand(right_expr, need_ordering, opts)) {
+					return "";
+				}
+			}
+			string left  = ExprFilterToSQL(left_expr, col, opts);
+			string right = ExprFilterToSQL(right_expr, col, opts);
 			if (left.empty() || right.empty()) return "";
 			return left + " " + op + " " + right;
 		}
 		if (BoundCastExpression::IsCast(expr)) {
-			return ExprFilterToSQL(BoundCastExpression::Child(expr.Cast<BoundFunctionExpression>()), col);
+			if (opts.optional) {
+				return "";
+			}
+			return ExprFilterToSQL(BoundCastExpression::Child(func), col, opts);
+		}
+		auto fname = func.Function().GetName().GetIdentifierName();
+		const Expression *child = nullptr;
+		if (fname == TableFilterOptionalFun::Name && func.BindInfo()) {
+			child = func.BindInfo()->Cast<OptionalFilterFunctionData>().child_filter_expr.get();
+		} else if (fname == TableFilterSelectivityOptionalFun::Name && func.BindInfo()) {
+			child = func.BindInfo()->Cast<SelectivityOptionalFilterFunctionData>().child_filter_expr.get();
+		}
+		if (child) {
+			FilterSQLOptions child_opts = opts;
+			child_opts.optional = true;
+			return ExprFilterToSQL(*child, col, child_opts);
 		}
 		return "";
 	}
 	case ExpressionClass::BOUND_CONJUNCTION: {
 		auto &conj = expr.Cast<BoundConjunctionExpression>();
-		string op = (conj.GetExpressionType() == ExpressionType::CONJUNCTION_AND) ? " AND " : " OR ";
+		bool is_and = conj.GetExpressionType() == ExpressionType::CONJUNCTION_AND;
+		string op = is_and ? " AND " : " OR ";
 		vector<string> parts;
 		for (auto &child : conj.GetChildren()) {
-			string s = ExprFilterToSQL(*child, col);
-			if (s.empty()) return "";
+			string s = ExprFilterToSQL(*child, col, opts);
+			if (s.empty()) {
+				// An optional conjunct may be skipped: the rest of the AND still holds (a join publishes
+				// "IN (...) AND <prefix-range/bloom>" on one column, and only the IN translates).
+				if (is_and && (opts.optional || IsOptionalFilterWrapper(*child))) continue;
+				return "";
+			}
 			parts.push_back(s);
 		}
 		if (parts.empty()) return "";
@@ -176,8 +336,11 @@ static string ExprFilterToSQL(const Expression &expr, const string &col) {
 	}
 	case ExpressionClass::BOUND_OPERATOR: {
 		auto &op_expr = expr.Cast<BoundOperatorExpression>();
+		if (op_expr.GetExpressionType() == ExpressionType::COMPARE_IN) {
+			return InListToSQL(op_expr, col, opts);
+		}
 		if (op_expr.GetChildren().size() == 1) {
-			string c = ExprFilterToSQL(*op_expr.GetChildren()[0], col);
+			string c = ExprFilterToSQL(*op_expr.GetChildren()[0], col, opts);
 			if (c.empty()) return "";
 			if (op_expr.GetExpressionType() == ExpressionType::OPERATOR_IS_NULL) return c + " IS NULL";
 			if (op_expr.GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL) return c + " IS NOT NULL";
@@ -189,7 +352,7 @@ static string ExprFilterToSQL(const Expression &expr, const string &col) {
 	}
 }
 
-static string TransformFilter(const string &col, const TableFilter &filter) {
+static string TransformFilter(const string &col, const TableFilter &filter, const FilterSQLOptions &opts) {
 	switch (filter.filter_type) {
 	case TableFilterType::LEGACY_IS_NULL:
 		return col + " IS NULL";
@@ -197,11 +360,11 @@ static string TransformFilter(const string &col, const TableFilter &filter) {
 		return col + " IS NOT NULL";
 	case TableFilterType::LEGACY_CONJUNCTION_AND: {
 		auto &cf = filter.Cast<LegacyConjunctionAndFilter>();
-		return CreateExpression(col, cf.child_filters, "AND");
+		return CreateExpression(col, cf.child_filters, "AND", opts);
 	}
 	case TableFilterType::LEGACY_CONJUNCTION_OR: {
 		auto &cf = filter.Cast<LegacyConjunctionOrFilter>();
-		return CreateExpression(col, cf.child_filters, "OR");
+		return CreateExpression(col, cf.child_filters, "OR", opts);
 	}
 	case TableFilterType::LEGACY_CONSTANT_COMPARISON: {
 		auto &cf = filter.Cast<LegacyConstantFilter>();
@@ -222,14 +385,14 @@ static string TransformFilter(const string &col, const TableFilter &filter) {
 	case TableFilterType::LEGACY_OPTIONAL_FILTER: {
 		auto &of = filter.Cast<LegacyOptionalFilter>();
 		if (of.child_filter) {
-			return TransformFilter(col, *of.child_filter);
+			return TransformFilter(col, *of.child_filter, opts);
 		}
 		return "";
 	}
 	case TableFilterType::EXPRESSION_FILTER: {
 		auto &ef = filter.Cast<ExpressionFilter>();
 		if (ef.expr) {
-			return ExprFilterToSQL(*ef.expr, col);
+			return ExprFilterToSQL(*ef.expr, col, opts);
 		}
 		return "";
 	}
@@ -246,7 +409,9 @@ static string TransformFilter(const string &col, const TableFilter &filter) {
 // (bind_data.all_names).  Called by the optimizer before the agg-pushdown
 // column rewrite replaces column_ids and makes the projection indices invalid.
 string HttpSQLBuildWhereFromTableFilters(const TableFilterSet &filters, const vector<ColumnIndex> &column_ids,
-                                          const vector<string> &names) {
+                                          const vector<string> &names, const HttpSQLFilterSettings &settings) {
+	FilterSQLOptions opts;
+	opts.settings = settings;
 	if (!filters.HasFilters()) {
 		return "";
 	}
@@ -265,7 +430,7 @@ string HttpSQLBuildWhereFromTableFilters(const TableFilterSet &filters, const ve
 			continue;
 		}
 		string col_name = "`" + names[phys_col] + "`";
-		auto s = TransformFilter(col_name, entry.Filter());
+		auto s = TransformFilter(col_name, entry.Filter(), opts);
 		if (!s.empty()) {
 			parts.push_back(s);
 		}
@@ -275,7 +440,10 @@ string HttpSQLBuildWhereFromTableFilters(const TableFilterSet &filters, const ve
 
 // Build WHERE clause from ArrowStreamParameters::filters.
 // filter_to_col maps filter column index → physical schema column index.
-static string BuildWhereClause(const ArrowStreamParameters &parameters, const vector<string> &all_names) {
+static string BuildWhereClause(const ArrowStreamParameters &parameters, const vector<string> &all_names,
+                               const HttpSQLFilterSettings &settings) {
+	FilterSQLOptions opts;
+	opts.settings = settings;
 	if (!parameters.filters || !parameters.filters->HasFilters()) {
 		return "";
 	}
@@ -293,7 +461,7 @@ static string BuildWhereClause(const ArrowStreamParameters &parameters, const ve
 			continue;
 		}
 		string col_name = "`" + all_names[phys_col] + "`";
-		auto s = TransformFilter(col_name, filter);
+		auto s = TransformFilter(col_name, filter, opts);
 		if (!s.empty()) {
 			parts.push_back(s);
 		}
@@ -328,7 +496,7 @@ static unique_ptr<ArrowArrayStreamWrapper> DoProduceStream(HttpSQLBindData &bind
 	if (agg_mode) {
 		where_clause = bind.agg_where_clause;
 	} else {
-		where_clause = BuildWhereClause(parameters, bind.all_names);
+		where_clause = BuildWhereClause(parameters, bind.all_names, HttpSQLGetFilterSettings(bind.context.lock().get()));
 	}
 
 	// ── Assemble JSON request body ─────────────────────────────────────────
@@ -424,6 +592,17 @@ static unique_ptr<FunctionData> HttpSQLDeserialize(Deserializer &, BoundTableFun
 	throw NotImplementedException("HttpSQLDeserialize");
 }
 
+// Row count the server reported for the table (sum of information_schema.TABLE_ROWS over the shards).
+// Without it every scan is estimated at ~1 row and the join optimizer cannot tell the small side.
+static unique_ptr<NodeStatistics> HttpSQLCardinality(ClientContext &context, const FunctionData *bind_data_p) {
+	auto &bind_data = bind_data_p->Cast<HttpSQLBindData>();
+	auto rows = bind_data.table.GetStorageInfo(context).cardinality;
+	if (!rows.IsValid() || rows.GetIndex() == 0) {
+		return nullptr;
+	}
+	return make_uniq<NodeStatistics>(rows.GetIndex());
+}
+
 static BindInfo HttpSQLGetBindInfo(TableFunctionGetBindInfoInput &input) {
 	BindInfo info(ScanType::EXTERNAL);
 	return info;
@@ -436,6 +615,7 @@ TableFunction CreateHttpSQLScanFunction() {
 	func.SetSerializeCallback(HttpSQLSerialize);
 	func.SetDeserializeCallback(HttpSQLDeserialize);
 	func.get_bind_info = HttpSQLGetBindInfo;
+	func.cardinality = HttpSQLCardinality;
 	func.projection_pushdown = true;
 	func.filter_pushdown = true;
 	return func;
