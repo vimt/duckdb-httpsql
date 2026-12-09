@@ -74,6 +74,10 @@ static string TransformConstant(const Value &val) {
 	case LogicalTypeId::UBIGINT:
 	case LogicalTypeId::FLOAT:
 	case LogicalTypeId::DOUBLE:
+	case LogicalTypeId::HUGEINT:
+	case LogicalTypeId::UHUGEINT:
+	// Unquoted: MySQL compares a DECIMAL column with a string constant as DOUBLE in some paths (IN).
+	case LogicalTypeId::DECIMAL:
 		return val.ToString();
 	default:
 		return "'" + StringUtil::Replace(StringUtil::Replace(val.ToString(), "\\", "\\\\"), "'", "\\'") + "'";
@@ -469,6 +473,66 @@ static string BuildWhereClause(const ArrowStreamParameters &parameters, const ve
 	return parts.empty() ? "" : StringUtil::Join(parts, " AND ");
 }
 
+ClientProperties HttpSQLArrowProperties(ClientContext &context) {
+	ClientProperties props;
+	props.client_context = &context;
+	return props;
+}
+
+// Arrow formats that decode the same way. The server labels timestamps with a zone ("tsu:UTC") while
+// the bind-time schema has none; only the unit changes the decoding.
+static bool SameArrowLayout(const ArrowSchema &actual, const ArrowSchema &expected) {
+	string a = actual.format ? actual.format : "";
+	string e = expected.format ? expected.format : "";
+	if (StringUtil::StartsWith(a, "ts") && StringUtil::StartsWith(e, "ts")) {
+		a = a.substr(0, 4);
+		e = e.substr(0, 4);
+	}
+	// "d:p,s" is the 128-bit default; DuckDB spells the bit width out.
+	if (StringUtil::StartsWith(a, "d:") && StringUtil::EndsWith(a, ",128")) {
+		a = a.substr(0, a.size() - 4);
+	}
+	if (StringUtil::StartsWith(e, "d:") && StringUtil::EndsWith(e, ",128")) {
+		e = e.substr(0, e.size() - 4);
+	}
+	if (a != e || actual.n_children != expected.n_children) {
+		return false;
+	}
+	for (int64_t i = 0; i < actual.n_children; i++) {
+		if (!SameArrowLayout(*actual.children[i], *expected.children[i])) {
+			return false;
+		}
+	}
+	return true;
+}
+
+// The stream must carry exactly the columns DuckDB will decode, in order and with the same layout:
+// DuckDB converts by position with the bind-time schema, so a mismatch reads wrong values silently.
+// expected holds the bind-time schema's fields for the requested columns.
+static string CheckStreamSchema(const ArrowSchema &actual, const vector<const ArrowSchema *> &expected,
+                                bool check_names) {
+	if (actual.n_children != (int64_t)expected.size()) {
+		return StringUtil::Format("httpsql: server returned %d columns, expected %d", actual.n_children,
+		                          expected.size());
+	}
+	for (idx_t i = 0; i < expected.size(); i++) {
+		auto &a = *actual.children[i];
+		auto &e = *expected[i];
+		string a_name = a.name ? a.name : "";
+		string e_name = e.name ? e.name : "";
+		if (check_names && a_name != e_name) {
+			return StringUtil::Format("httpsql: server returned column \"%s\" at position %d, expected \"%s\"",
+			                          a_name, i, e_name);
+		}
+		if (!SameArrowLayout(a, e)) {
+			return StringUtil::Format(
+			    "httpsql: column \"%s\" has Arrow type %s, expected %s (catalog out of date?)", e_name,
+			    a.format ? a.format : "?", e.format ? e.format : "?");
+		}
+	}
+	return "";
+}
+
 // ─── Produce (called via HttpSQLArrowScanFactory::ProduceStream) ─────────────
 
 static unique_ptr<ArrowArrayStreamWrapper> DoProduceStream(HttpSQLBindData &bind,
@@ -566,7 +630,34 @@ static unique_ptr<ArrowArrayStreamWrapper> DoProduceStream(HttpSQLBindData &bind
 		                  resp.error.c_str());
 	}
 
-	return HttpSQLMakeIPCStream(std::move(resp.body));
+	// Bind-time fields for the requested columns: by name for a plain scan, all virtual columns in
+	// order for an aggregate pushdown. An empty projection has nothing to decode and is not checked.
+	auto &root = bind.schema_root.arrow_schema;
+	vector<const ArrowSchema *> expected;
+	if (agg_mode) {
+		for (int64_t i = 0; i < root.n_children; i++) {
+			expected.push_back(root.children[i]);
+		}
+	} else {
+		for (auto &c : col_names) {
+			for (int64_t i = 0; i < root.n_children; i++) {
+				if (root.children[i]->name && c == root.children[i]->name) {
+					expected.push_back(root.children[i]);
+					break;
+				}
+			}
+		}
+		if (expected.size() != col_names.size()) {
+			throw InternalException("httpsql: projected column missing from the bind-time schema");
+		}
+	}
+	HttpSQLSchemaCheck check;
+	if (!expected.empty()) {
+		check = [expected, agg_mode](const ArrowSchema &actual) {
+			return CheckStreamSchema(actual, expected, !agg_mode);
+		};
+	}
+	return HttpSQLMakeIPCStream(std::move(resp.body), std::move(check));
 }
 
 // ─── Scan function registration ───────────────────────────────────────────────

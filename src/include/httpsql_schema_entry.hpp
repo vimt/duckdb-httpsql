@@ -32,6 +32,9 @@ private:
 
 	int ttl_sec_;
 	unordered_map<string, unique_ptr<CatalogEntry>> tables_;
+	// Entries dropped or replaced by a refresh. Queries already bound may still hold references to them,
+	// so they live as long as the catalog.
+	vector<unique_ptr<CatalogEntry>> retired_tables_;
 	bool tables_loaded_ = false;
 	std::chrono::steady_clock::time_point tables_loaded_at_;
 	mutex tables_lock_;

@@ -35,7 +35,7 @@ TableFunction HttpSQLTableEntry::GetScanFunction(ClientContext &context, unique_
 
 	// Synthesize an Arrow schema from DuckDB types so that ArrowScanInitGlobal
 	// can build the projection map without making a network call at bind time.
-	auto options = context.GetClientProperties();
+	auto options = HttpSQLArrowProperties(context);
 	ArrowConverter::ToArrowSchema(&result->schema_root.arrow_schema, types, names, options);
 
 	// Populate arrow_table so ArrowScanFunction knows types/names.
@@ -48,7 +48,7 @@ TableFunction HttpSQLTableEntry::GetScanFunction(ClientContext &context, unique_
 
 TableStorageInfo HttpSQLTableEntry::GetStorageInfo(ClientContext &) {
 	TableStorageInfo result;
-	result.cardinality = row_estimate_;
+	result.cardinality = row_estimate_.load();
 	return result;
 }
 

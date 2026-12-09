@@ -3,6 +3,7 @@
 #include "duckdb/parser/column_list.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "httpsql_config.hpp"
+#include <atomic>
 
 namespace duckdb {
 
@@ -21,10 +22,16 @@ public:
 
 private:
 	ColumnList column_list_;
-	idx_t row_estimate_ = 0;
+	// Written by a catalog refresh while other connections plan queries with it.
+	std::atomic<idx_t> row_estimate_ {0};
+	// Column names, types and nullability as the server described them; a refresh reuses this entry
+	// while the signature is unchanged.
+	string signature_;
 
 public:
 	void SetRowEstimate(idx_t n) { row_estimate_ = n; }
+	void SetSignature(string s) { signature_ = std::move(s); }
+	const string &GetSignature() const { return signature_; }
 };
 
 } // namespace duckdb

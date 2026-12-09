@@ -483,7 +483,7 @@ static column_binding_map_t<ColumnBinding> TryHandleAggregate(OptimizerExtension
 	if (bind_data.schema_root.arrow_schema.release) {
 		bind_data.schema_root.arrow_schema.release(&bind_data.schema_root.arrow_schema);
 	}
-	auto options = input.context.GetClientProperties();
+	auto options = HttpSQLArrowProperties(input.context);
 	ArrowConverter::ToArrowSchema(&bind_data.schema_root.arrow_schema, virtual_types, virtual_names, options);
 	bind_data.arrow_table = ArrowTableSchema();
 	ArrowTableFunction::PopulateArrowTableSchema(input.context, bind_data.arrow_table,

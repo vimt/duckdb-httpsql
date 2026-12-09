@@ -444,10 +444,41 @@ bool HttpSQLBodyStream::AdvanceChunk() {
 	}
 	chunk_remaining_ = (int64_t)std::stoul(line, nullptr, 16);
 	if (chunk_remaining_ == 0) {
+		// Last chunk: consume the trailer up to the blank line, so a pooled connection starts clean.
+		while (true) {
+			if (!ReadLine(line)) {
+				if (error_.empty()) {
+					error_ = "connection closed while reading chunked trailer";
+				}
+				return false;
+			}
+			if (line.empty()) {
+				break;
+			}
+		}
 		finished_ = true;
 		return false;
 	}
 	return true;
+}
+
+bool HttpSQLBodyStream::FinishBody() {
+	if (!error_.empty()) {
+		return false;
+	}
+	if (finished_) {
+		return true;
+	}
+	if (is_chunked_ && chunk_remaining_ == 0 && !AdvanceChunk() && finished_) {
+		return true;
+	}
+	if (!is_chunked_ && content_remaining_ <= 0) {
+		return true; // all Content-Length bytes read, or the body ends when the server closes
+	}
+	if (error_.empty()) {
+		error_ = "unexpected data after the end of the Arrow stream";
+	}
+	return false;
 }
 
 bool HttpSQLBodyStream::ReadRaw(void *dst, size_t n) {

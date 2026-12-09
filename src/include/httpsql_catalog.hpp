@@ -45,6 +45,8 @@ private:
 	string server_url_;
 	int schema_ttl_sec_;
 	unordered_map<string, unique_ptr<HttpSQLSchemaEntry>> schema_entries_;
+	// Schemas a refresh no longer lists; kept alive for queries that already resolved them.
+	vector<unique_ptr<HttpSQLSchemaEntry>> retired_schemas_;
 	bool schemas_loaded_ = false;
 	std::chrono::steady_clock::time_point schemas_loaded_at_;
 	mutex schema_lock_;

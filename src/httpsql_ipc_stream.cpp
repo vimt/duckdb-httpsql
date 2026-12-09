@@ -20,6 +20,7 @@ namespace duckdb {
 
 struct HttpSQLIPCState {
 	std::unique_ptr<HttpSQLBodyStream> stream;
+	HttpSQLSchemaCheck check_schema;
 	// Logical byte offset within the Arrow IPC stream (used for 8-byte alignment).
 	int64_t bytes_consumed = 0;
 
@@ -34,7 +35,8 @@ struct HttpSQLIPCState {
 	std::vector<uint8_t> body_buf;
 	size_t body_size = 0; // valid bytes in body_buf after the last NextMessage()
 
-	explicit HttpSQLIPCState(std::unique_ptr<HttpSQLBodyStream> s) : stream(std::move(s)) {
+	HttpSQLIPCState(std::unique_ptr<HttpSQLBodyStream> s, HttpSQLSchemaCheck check)
+	    : stream(std::move(s)), check_schema(std::move(check)) {
 		ArrowIpcDecoderInit(&decoder);
 		schema.release = nullptr;
 	}
@@ -91,18 +93,30 @@ struct HttpSQLIPCState {
 		// Read 8-byte prefix: [continuation token (4)] [metadata_size (4)]
 		uint8_t prefix[8];
 		if (!ReadExact(prefix, 8)) {
+			// The server ends a failed query by dropping the connection without the EOS marker; a
+			// body that ends cleanly but early is just as incomplete.
+			if (last_error.empty()) {
+				last_error = "response ended before the Arrow end-of-stream marker";
+			}
 			finished = true;
 			return false;
 		}
 		// bytes_consumed already incremented inside ReadExact.
 
+		uint32_t continuation;
 		int32_t meta_size;
+		memcpy(&continuation, prefix, 4);
 		memcpy(&meta_size, prefix + 4, 4);
 
-		// meta_size == -1 is the Arrow IPC EOS marker.
-		if (meta_size < 0) {
+		// Every message starts with the 0xFFFFFFFF continuation token; the EOS marker is the token
+		// followed by a zero length. Anything else is a corrupt stream, not an end.
+		if (continuation != 0xFFFFFFFFu || meta_size < 0) {
+			last_error = "corrupt Arrow IPC message prefix";
 			finished = true;
 			return false;
+		}
+		if (meta_size == 0) {
+			return FinishAtEOS();
 		}
 
 		// Read header: prefix bytes we already have + metadata bytes.
@@ -126,8 +140,7 @@ struct HttpSQLIPCState {
 		ArrowError err;
 		int rc = ArrowIpcDecoderDecodeHeader(&decoder, hv, &err);
 		if (rc == ENODATA) {
-			finished = true;
-			return false;
+			return FinishAtEOS();
 		}
 		if (rc != NANOARROW_OK) {
 			last_error = err.message;
@@ -147,6 +160,16 @@ struct HttpSQLIPCState {
 		}
 
 		return true;
+	}
+
+	// Arrow EOS reached: the HTTP body must end right here too, or the response was not what the
+	// server meant to send.
+	bool FinishAtEOS() {
+		finished = true;
+		if (!stream->FinishBody()) {
+			last_error = stream->LastError().empty() ? "invalid end of HTTP body" : stream->LastError();
+		}
+		return false;
 	}
 
 	ArrowBufferView BodyView() const {
@@ -187,6 +210,14 @@ struct HttpSQLIPCState {
 		if (rc != NANOARROW_OK) {
 			last_error = err.message;
 			return rc;
+		}
+		if (check_schema) {
+			auto mismatch = check_schema(schema);
+			if (!mismatch.empty()) {
+				last_error = mismatch;
+				finished = true;
+				return EIO;
+			}
 		}
 		schema_read = true;
 		return GetSchema(out); // recurse once to deep-copy into caller
@@ -256,14 +287,15 @@ static void IPCRelease(ArrowArrayStream *stream) {
 
 // ── Public API ─────────────────────────────────────────────────────────────
 
-unique_ptr<ArrowArrayStreamWrapper> HttpSQLMakeIPCStream(std::unique_ptr<HttpSQLBodyStream> stream) {
+unique_ptr<ArrowArrayStreamWrapper> HttpSQLMakeIPCStream(std::unique_ptr<HttpSQLBodyStream> stream,
+                                                         HttpSQLSchemaCheck check_schema) {
 	auto result = make_uniq<ArrowArrayStreamWrapper>();
 	auto &s = result->arrow_array_stream;
 	s.get_schema = IPCGetSchema;
 	s.get_next = IPCGetNext;
 	s.get_last_error = IPCGetLastError;
 	s.release = IPCRelease;
-	s.private_data = new HttpSQLIPCState(std::move(stream));
+	s.private_data = new HttpSQLIPCState(std::move(stream), std::move(check_schema));
 	// number_of_rows removed in v2.0 — row count is unknown at stream creation time
 	return result;
 }

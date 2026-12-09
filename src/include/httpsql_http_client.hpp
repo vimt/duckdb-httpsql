@@ -45,6 +45,10 @@ public:
 	bool ReadExact(void *dst, size_t n);
 
 	bool Finished() const { return finished_; }
+
+	// Checks that the HTTP body ends here (terminating chunk / all Content-Length bytes). Returns
+	// false, with LastError set, if more data follows or the connection dropped first.
+	bool FinishBody();
 	const std::string &LastError() const { return error_; }
 
 private:

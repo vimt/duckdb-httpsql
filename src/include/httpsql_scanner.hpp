@@ -58,6 +58,10 @@ struct HttpSQLBindData : public ArrowScanFunctionData {
 	}
 };
 
+// Arrow layout the scan decodes with. Fixed rather than taken from the client's arrow_* settings: the
+// server's layout does not change with them, and DuckDB decodes the stream with this bind-time schema.
+ClientProperties HttpSQLArrowProperties(ClientContext &context);
+
 // SET httpsql_max_in_list_size = N: IN lists longer than N are pushed to MySQL as a [min, max] range
 // (columns with portable ordering only, otherwise the IN is not pushed). 0 pushes every IN as a range.
 static constexpr const char *HTTPSQL_MAX_IN_LIST_SIZE_SETTING = "httpsql_max_in_list_size";
