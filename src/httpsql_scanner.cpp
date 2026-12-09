@@ -405,6 +405,139 @@ static string TransformFilter(const string &col, const TableFilter &filter, cons
 	}
 }
 
+// ─── eq_filters: equality values for server-side shard pruning ──────────────
+// The values a column must equal for a row to qualify: col = c, col IN (...), or an AND holding one.
+// Optional filters (IN lists, join runtime filters) count too: DuckDB derived them from the query, so no
+// qualifying row lies outside them. Strings and integers only: the server reads a shard number from
+// their text.
+static bool IsEqFilterValue(const Value &v) {
+	if (v.IsNull() || v.type().HasAlias()) {
+		return false;
+	}
+	switch (v.type().id()) {
+	case LogicalTypeId::VARCHAR:
+		return StringValue::Get(v).find('\0') == string::npos;
+	case LogicalTypeId::TINYINT:
+	case LogicalTypeId::SMALLINT:
+	case LogicalTypeId::INTEGER:
+	case LogicalTypeId::BIGINT:
+	case LogicalTypeId::UTINYINT:
+	case LogicalTypeId::USMALLINT:
+	case LogicalTypeId::UINTEGER:
+	case LogicalTypeId::UBIGINT:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static bool SetEqValues(const vector<Value> &values, const FilterSQLOptions &opts, vector<Value> &out) {
+	if (values.empty() || values.size() > opts.settings.max_in_list_size) {
+		return false;
+	}
+	for (auto &v : values) {
+		if (!IsEqFilterValue(v)) {
+			return false;
+		}
+	}
+	out = values;
+	return true;
+}
+
+static bool ExprEqValues(const Expression &expr, const FilterSQLOptions &opts, vector<Value> &out) {
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::BOUND_FUNCTION: {
+		auto &func = expr.Cast<BoundFunctionExpression>();
+		if (BoundComparisonExpression::IsComparison(expr)) {
+			if (expr.GetExpressionType() != ExpressionType::COMPARE_EQUAL) {
+				return false;
+			}
+			auto &left = BoundComparisonExpression::Left(func);
+			auto &right = BoundComparisonExpression::Right(func);
+			const Expression *constant = IsColumnRef(left) ? &right : IsColumnRef(right) ? &left : nullptr;
+			if (!constant || constant->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+				return false;
+			}
+			return SetEqValues({constant->Cast<BoundConstantExpression>().GetValue()}, opts, out);
+		}
+		auto fname = func.Function().GetName().GetIdentifierName();
+		if (fname == TableFilterOptionalFun::Name && func.BindInfo()) {
+			return ExprEqValues(*func.BindInfo()->Cast<OptionalFilterFunctionData>().child_filter_expr, opts, out);
+		}
+		if (fname == TableFilterSelectivityOptionalFun::Name && func.BindInfo()) {
+			return ExprEqValues(*func.BindInfo()->Cast<SelectivityOptionalFilterFunctionData>().child_filter_expr,
+			                    opts, out);
+		}
+		return false;
+	}
+	case ExpressionClass::BOUND_CONJUNCTION: {
+		if (expr.GetExpressionType() != ExpressionType::CONJUNCTION_AND) {
+			return false;
+		}
+		for (auto &child : expr.Cast<BoundConjunctionExpression>().GetChildren()) {
+			if (ExprEqValues(*child, opts, out)) {
+				return true;
+			}
+		}
+		return false;
+	}
+	case ExpressionClass::BOUND_OPERATOR: {
+		auto &op_expr = expr.Cast<BoundOperatorExpression>();
+		auto &children = op_expr.GetChildren();
+		if (op_expr.GetExpressionType() != ExpressionType::COMPARE_IN || children.size() < 2 ||
+		    !IsColumnRef(*children[0])) {
+			return false;
+		}
+		vector<Value> values;
+		for (idx_t i = 1; i < children.size(); i++) {
+			if (children[i]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+				return false;
+			}
+			values.push_back(children[i]->Cast<BoundConstantExpression>().GetValue());
+		}
+		return SetEqValues(values, opts, out);
+	}
+	default:
+		return false;
+	}
+}
+
+static bool FilterEqValues(const TableFilter &filter, const FilterSQLOptions &opts, vector<Value> &out) {
+	switch (filter.filter_type) {
+	case TableFilterType::LEGACY_CONSTANT_COMPARISON: {
+		auto &cf = filter.Cast<LegacyConstantFilter>();
+		return cf.comparison_type == ExpressionType::COMPARE_EQUAL && SetEqValues({cf.constant}, opts, out);
+	}
+	case TableFilterType::LEGACY_IN_FILTER:
+		return SetEqValues(filter.Cast<LegacyInFilter>().values, opts, out);
+	case TableFilterType::LEGACY_CONJUNCTION_AND:
+		for (auto &child : filter.Cast<LegacyConjunctionAndFilter>().child_filters) {
+			if (FilterEqValues(*child, opts, out)) {
+				return true;
+			}
+		}
+		return false;
+	case TableFilterType::LEGACY_OPTIONAL_FILTER: {
+		auto &of = filter.Cast<LegacyOptionalFilter>();
+		return of.child_filter && FilterEqValues(*of.child_filter, opts, out);
+	}
+	case TableFilterType::EXPRESSION_FILTER: {
+		auto &ef = filter.Cast<ExpressionFilter>();
+		return ef.expr && ExprEqValues(*ef.expr, opts, out);
+	}
+	default:
+		return false;
+	}
+}
+
+static void AddEqFilter(HttpSQLEqFilters *eq_filters, const string &col_name, const TableFilter &filter,
+                        const FilterSQLOptions &opts) {
+	vector<Value> values;
+	if (eq_filters && FilterEqValues(filter, opts, values)) {
+		eq_filters->emplace_back(col_name, std::move(values));
+	}
+}
+
 // Build WHERE clause directly from a LogicalGet's table_filters.
 // In DuckDB v2.0 the filter key is a ProjectionIndex (position in the Get's
 // column_ids projection list), NOT a physical column index.  column_ids maps
@@ -413,7 +546,8 @@ static string TransformFilter(const string &col, const TableFilter &filter, cons
 // (bind_data.all_names).  Called by the optimizer before the agg-pushdown
 // column rewrite replaces column_ids and makes the projection indices invalid.
 string HttpSQLBuildWhereFromTableFilters(const TableFilterSet &filters, const vector<ColumnIndex> &column_ids,
-                                          const vector<string> &names, const HttpSQLFilterSettings &settings) {
+                                          const vector<string> &names, const HttpSQLFilterSettings &settings,
+                                          HttpSQLEqFilters *eq_filters) {
 	FilterSQLOptions opts;
 	opts.settings = settings;
 	if (!filters.HasFilters()) {
@@ -433,6 +567,7 @@ string HttpSQLBuildWhereFromTableFilters(const TableFilterSet &filters, const ve
 		if (phys_col >= names.size()) {
 			continue;
 		}
+		AddEqFilter(eq_filters, names[phys_col], entry.Filter(), opts);
 		string col_name = "`" + names[phys_col] + "`";
 		auto s = TransformFilter(col_name, entry.Filter(), opts);
 		if (!s.empty()) {
@@ -445,7 +580,7 @@ string HttpSQLBuildWhereFromTableFilters(const TableFilterSet &filters, const ve
 // Build WHERE clause from ArrowStreamParameters::filters.
 // filter_to_col maps filter column index → physical schema column index.
 static string BuildWhereClause(const ArrowStreamParameters &parameters, const vector<string> &all_names,
-                               const HttpSQLFilterSettings &settings) {
+                               const HttpSQLFilterSettings &settings, HttpSQLEqFilters &eq_filters) {
 	FilterSQLOptions opts;
 	opts.settings = settings;
 	if (!parameters.filters || !parameters.filters->HasFilters()) {
@@ -464,6 +599,7 @@ static string BuildWhereClause(const ArrowStreamParameters &parameters, const ve
 		if (phys_col == COLUMN_IDENTIFIER_ROW_ID || phys_col >= all_names.size()) {
 			continue;
 		}
+		AddEqFilter(&eq_filters, all_names[phys_col], filter, opts);
 		string col_name = "`" + all_names[phys_col] + "`";
 		auto s = TransformFilter(col_name, filter, opts);
 		if (!s.empty()) {
@@ -557,10 +693,13 @@ static unique_ptr<ArrowArrayStreamWrapper> DoProduceStream(HttpSQLBindData &bind
 	// longer map to real columns.  Use the pre-computed clause saved before the
 	// rewrite.  In non-agg mode use the live parameters as usual.
 	string where_clause;
+	HttpSQLEqFilters eq_filters;
 	if (agg_mode) {
 		where_clause = bind.agg_where_clause;
+		eq_filters = bind.agg_eq_filters;
 	} else {
-		where_clause = BuildWhereClause(parameters, bind.all_names, HttpSQLGetFilterSettings(bind.context.lock().get()));
+		where_clause = BuildWhereClause(parameters, bind.all_names, HttpSQLGetFilterSettings(bind.context.lock().get()),
+		                                eq_filters);
 	}
 
 	// ── Assemble JSON request body ─────────────────────────────────────────
@@ -579,6 +718,17 @@ static unique_ptr<ArrowArrayStreamWrapper> DoProduceStream(HttpSQLBindData &bind
 
 	if (!where_clause.empty()) {
 		yyjson_mut_obj_add_strcpy(jdoc, jroot, "where", where_clause.c_str());
+	}
+	if (!eq_filters.empty()) {
+		yyjson_mut_val *jeq = yyjson_mut_obj(jdoc);
+		yyjson_mut_obj_add_val(jdoc, jroot, "eq_filters", jeq);
+		for (auto &entry : eq_filters) {
+			yyjson_mut_val *jvals = yyjson_mut_arr(jdoc);
+			for (auto &v : entry.second) {
+				yyjson_mut_arr_add_strcpy(jdoc, jvals, v.ToString().c_str());
+			}
+			yyjson_mut_obj_add(jeq, yyjson_mut_strcpy(jdoc, entry.first.c_str()), jvals);
+		}
 	}
 	if (!bind.limit_clause.empty()) {
 		yyjson_mut_obj_add_strcpy(jdoc, jroot, "limit", bind.limit_clause.c_str());

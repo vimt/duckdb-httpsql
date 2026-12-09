@@ -395,5 +395,36 @@ class DefaultSchemaTest(HttpSQLTestCase):
         self.assertFalse(ok, out)
 
 
+class EqFiltersTest(HttpSQLTestCase):
+    """eq_filters carries the values a column must equal, so the server can skip shards."""
+
+    TABLE = pa.table({"user_id": pa.array([], pa.int64()), "tid": pa.array([], pa.string()),
+                      "n": pa.array([], pa.int32())})
+
+    def eq_filters(self, sql):
+        def query(req):
+            if req.get("agg_select"):
+                return chunked_response(ipc_bytes(pa.table({"c": pa.array([0], pa.int64())})))
+            return chunked_response(ipc_bytes(self.TABLE.select(req["columns"])))
+
+        tables = {"s": [{"name": "t", "columns": [col("user_id", "BIGINT"), col("tid", "VARCHAR"),
+                                                    col("n", "INTEGER")]}]}
+        srv = self.serve(simple_routes(["s"], tables, query))
+        ok, out = run_sql(srv.port, sql)
+        self.assertTrue(ok, out)
+        return [q.get("eq_filters") for q in srv.queries()]
+
+    def test_equality_and_in(self):
+        got = self.eq_filters("SELECT * FROM p.s.t WHERE user_id = 5 AND tid IN ('a', 'b') AND n > 1;")
+        self.assertEqual(got, [{"user_id": ["5"], "tid": ["a", "b"]}])
+
+    def test_or_across_columns_and_casts_are_not_sent(self):
+        self.assertEqual(self.eq_filters("SELECT * FROM p.s.t WHERE user_id = 5 OR n = 1;"), [None])
+        self.assertEqual(self.eq_filters("SELECT * FROM p.s.t WHERE user_id::VARCHAR = '5';"), [None])
+
+    def test_aggregate_pushdown(self):
+        self.assertEqual(self.eq_filters("SELECT count(*) FROM p.s.t WHERE tid = 'a';"), [{"tid": ["a"]}])
+
+
 if __name__ == "__main__":
     unittest.main()

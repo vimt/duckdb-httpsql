@@ -446,7 +446,7 @@ static column_binding_map_t<ColumnBinding> TryHandleAggregate(OptimizerExtension
 	if (get.table_filters.HasFilters()) {
 		bind_data.agg_where_clause =
 		    HttpSQLBuildWhereFromTableFilters(get.table_filters, get.GetColumnIds(), bind_data.all_names,
-		                                      HttpSQLGetFilterSettings(&input.context));
+		                                      HttpSQLGetFilterSettings(&input.context), &bind_data.agg_eq_filters);
 		get.table_filters.ClearFilters();
 	}
 

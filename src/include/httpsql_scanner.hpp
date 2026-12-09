@@ -18,6 +18,9 @@ struct AggPushdown {
 
 struct HttpSQLBindData;
 
+// Column → the values it must equal for a row to qualify; sent as eq_filters so the server can skip shards.
+using HttpSQLEqFilters = vector<pair<string, vector<Value>>>;
+
 // ArrowScanFactory implementation: bridges DuckDB v2.0's Arrow scan framework
 // (which calls factory->ProduceStream during execution) to httpsql's HTTP-based
 // stream producer.  Holds a raw back-pointer to the bind_data that owns the
@@ -44,6 +47,7 @@ struct HttpSQLBindData : public ArrowScanFunctionData {
 	unique_ptr<AggPushdown> agg_pushdown;
 	// WHERE clause pre-computed by the optimizer before agg column rewrite.
 	string agg_where_clause;
+	HttpSQLEqFilters agg_eq_filters;
 	// WHERE captured from parent LogicalFilter
 	string pre_filter_where;
 
@@ -80,7 +84,8 @@ HttpSQLFilterSettings HttpSQLGetFilterSettings(optional_ptr<ClientContext> conte
 // Build a SQL WHERE clause from a LogicalGet's table_filters before they are
 // invalidated by the agg-pushdown column rewrite.
 string HttpSQLBuildWhereFromTableFilters(const TableFilterSet &filters, const vector<ColumnIndex> &column_ids,
-                                          const vector<string> &names, const HttpSQLFilterSettings &settings);
+                                          const vector<string> &names, const HttpSQLFilterSettings &settings,
+                                          HttpSQLEqFilters *eq_filters = nullptr);
 
 TableFunction CreateHttpSQLScanFunction();
 
