@@ -192,19 +192,7 @@ static void RemapOperatorBindings(LogicalOperator &op, const column_binding_map_
 // ─── Expression → SQL (for capturing parent LogicalFilter WHERE) ─────────────
 
 static string ValueToSQL(const Value &val) {
-	if (val.IsNull()) return "NULL";
-	switch (val.type().id()) {
-	case LogicalTypeId::BOOLEAN:
-		return val.GetValue<bool>() ? "1" : "0";
-	case LogicalTypeId::TINYINT: case LogicalTypeId::SMALLINT:
-	case LogicalTypeId::INTEGER: case LogicalTypeId::BIGINT:
-	case LogicalTypeId::UTINYINT: case LogicalTypeId::USMALLINT:
-	case LogicalTypeId::UINTEGER: case LogicalTypeId::UBIGINT:
-	case LogicalTypeId::FLOAT: case LogicalTypeId::DOUBLE:
-		return val.ToString();
-	default:
-		return "'" + StringUtil::Replace(val.ToString(), "'", "\\'") + "'";
-	}
+	return HttpSQLConstantSQL(val);
 }
 
 static string ComparisonOpToSQL(ExpressionType type) {

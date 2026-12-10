@@ -4,6 +4,7 @@
 #include "httpsql_http_client.hpp"
 #include "httpsql_ipc_stream.hpp"
 
+#include "duckdb/common/types/blob.hpp"
 #include "duckdb/function/table/arrow.hpp"
 #include "yyjson.hpp"
 #include "nanoarrow/nanoarrow.hpp"
@@ -57,31 +58,103 @@ HttpSQLBindData::HttpSQLBindData(HttpSQLTableEntry &table_p)
 
 // ─── Filter → SQL WHERE clause ───────────────────────────────────────────────
 
-static string TransformConstant(const Value &val) {
+// ─── Constants: tokens in WHERE fragments, args or literals on the wire ─────
+// Token: \x01 <type> ':' <value as hex> \x02. Only hex digits sit between the markers, so no value can end a
+// token early; identifiers, operators and inline numbers never contain the markers.
+static constexpr char ARG_BEGIN = '\x01';
+static constexpr char ARG_END = '\x02';
+static constexpr const char *HEX_DIGITS = "0123456789abcdef";
+
+static string ArgToken(const char *type, const string &value) {
+	string out;
+	out.reserve(value.size() * 2 + 8);
+	out += ARG_BEGIN;
+	out += type;
+	out += ':';
+	for (unsigned char c : value) {
+		out += HEX_DIGITS[c >> 4];
+		out += HEX_DIGITS[c & 0xf];
+	}
+	out += ARG_END;
+	return out;
+}
+
+string HttpSQLConstantSQL(const Value &val) {
 	if (val.IsNull()) {
-		return "NULL";
+		return ArgToken("null", "");
 	}
 	switch (val.type().id()) {
 	case LogicalTypeId::BOOLEAN:
-		return val.GetValue<bool>() ? "1" : "0";
+		return ArgToken("bool", val.GetValue<bool>() ? "1" : "0");
 	case LogicalTypeId::TINYINT:
 	case LogicalTypeId::SMALLINT:
 	case LogicalTypeId::INTEGER:
 	case LogicalTypeId::BIGINT:
+		return ArgToken("int", val.ToString());
 	case LogicalTypeId::UTINYINT:
 	case LogicalTypeId::USMALLINT:
 	case LogicalTypeId::UINTEGER:
 	case LogicalTypeId::UBIGINT:
+		return ArgToken("uint", val.ToString());
 	case LogicalTypeId::FLOAT:
 	case LogicalTypeId::DOUBLE:
+		return ArgToken("float", val.ToString());
 	case LogicalTypeId::HUGEINT:
 	case LogicalTypeId::UHUGEINT:
-	// Unquoted: MySQL compares a DECIMAL column with a string constant as DOUBLE in some paths (IN).
 	case LogicalTypeId::DECIMAL:
 		return val.ToString();
+	case LogicalTypeId::BLOB:
+		return ArgToken("blob", StringValue::Get(val));
 	default:
-		return "'" + StringUtil::Replace(StringUtil::Replace(val.ToString(), "\\", "\\\\"), "'", "\\'") + "'";
+		return ArgToken("str", val.ToString());
 	}
+}
+
+static int HexValue(char c) {
+	if (c >= '0' && c <= '9') return c - '0';
+	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+	throw InternalException("httpsql: malformed constant token");
+}
+
+// Calls emit for each token in where, in order, and returns where with each token replaced by what emit
+// returned.
+template <class EMIT>
+static string ReplaceArgTokens(const string &where, EMIT &&emit) {
+	string out;
+	out.reserve(where.size());
+	idx_t pos = 0;
+	while (pos < where.size()) {
+		auto begin = where.find(ARG_BEGIN, pos);
+		if (begin == string::npos) {
+			out.append(where, pos, string::npos);
+			break;
+		}
+		out.append(where, pos, begin - pos);
+		auto colon = where.find(':', begin);
+		auto end = where.find(ARG_END, begin);
+		if (colon == string::npos || end == string::npos || colon > end || (end - colon - 1) % 2 != 0) {
+			throw InternalException("httpsql: malformed constant token");
+		}
+		HttpSQLArg arg;
+		arg.type = where.substr(begin + 1, colon - begin - 1);
+		for (idx_t i = colon + 1; i < end; i += 2) {
+			arg.value += static_cast<char>(HexValue(where[i]) << 4 | HexValue(where[i + 1]));
+		}
+		out += emit(arg);
+		pos = end + 1;
+	}
+	return out;
+}
+
+string HttpSQLWhereWithParams(const string &where, vector<HttpSQLArg> &args) {
+	return ReplaceArgTokens(where, [&](HttpSQLArg &arg) {
+		args.push_back(std::move(arg));
+		return string("?");
+	});
+}
+
+static string TransformConstant(const Value &val) {
+	return HttpSQLConstantSQL(val);
 }
 
 static string TransformComparison(ExpressionType type) {
@@ -717,7 +790,19 @@ static unique_ptr<ArrowArrayStreamWrapper> DoProduceStream(HttpSQLBindData &bind
 	}
 
 	if (!where_clause.empty()) {
-		yyjson_mut_obj_add_strcpy(jdoc, jroot, "where", where_clause.c_str());
+		// The server binds "args" to the placeholders of "where" in order.
+		vector<HttpSQLArg> args;
+		string where = HttpSQLWhereWithParams(where_clause, args);
+		yyjson_mut_obj_add_val(jdoc, jroot, "where", yyjson_mut_strncpy(jdoc, where.data(), where.size()));
+		yyjson_mut_val *jargs = yyjson_mut_arr(jdoc);
+		yyjson_mut_obj_add_val(jdoc, jroot, "args", jargs);
+		for (auto &arg : args) {
+			yyjson_mut_val *jarg = yyjson_mut_obj(jdoc);
+			yyjson_mut_obj_add_strcpy(jdoc, jarg, "t", arg.type.c_str());
+			string v = arg.type == "blob" ? Blob::ToBase64(string_t(arg.value)) : arg.value;
+			yyjson_mut_obj_add_val(jdoc, jarg, "v", yyjson_mut_strncpy(jdoc, v.data(), v.size()));
+			yyjson_mut_arr_append(jargs, jarg);
+		}
 	}
 	if (!eq_filters.empty()) {
 		yyjson_mut_val *jeq = yyjson_mut_obj(jdoc);

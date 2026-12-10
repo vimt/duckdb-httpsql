@@ -81,6 +81,18 @@ struct HttpSQLFilterSettings {
 };
 HttpSQLFilterSettings HttpSQLGetFilterSettings(optional_ptr<ClientContext> context);
 
+// A constant in a WHERE fragment. Fragments are built and combined as strings, so each constant stays a
+// token in them until the request is sent; there it becomes a ? and a typed arg the server binds (nothing
+// here quotes strings). DECIMAL and HUGEINT are written inline as numbers: no arg type binds them exactly (MySQL compares a
+// DECIMAL column with a string as DOUBLE, and int64/uint64 cannot hold a HUGEINT).
+string HttpSQLConstantSQL(const Value &val);
+
+struct HttpSQLArg {
+	string type;  // int | uint | float | str | bool | blob | null
+	string value; // int/uint/float/bool as decimal text; str/blob as raw bytes
+};
+string HttpSQLWhereWithParams(const string &where, vector<HttpSQLArg> &args);
+
 // Build a SQL WHERE clause from a LogicalGet's table_filters before they are
 // invalidated by the agg-pushdown column rewrite.
 string HttpSQLBuildWhereFromTableFilters(const TableFilterSet &filters, const vector<ColumnIndex> &column_ids,
