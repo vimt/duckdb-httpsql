@@ -327,6 +327,7 @@ HttpResponse HttpSQLHttpClient::DoRequestOnFd(int fd, const std::string &method,
 HttpResponse HttpSQLHttpClient::DoRequest(const std::string &method, const std::string &path,
                                            const std::string &body) {
 	// Try up to 2 attempts: first on a pooled/existing conn, then on a fresh one
+	std::string last_error;
 	for (int attempt = 0; attempt < 2; attempt++) {
 		int fd = (attempt == 0) ? AcquireConn() : NewConn();
 		if (fd < 0) {
@@ -341,9 +342,10 @@ HttpResponse HttpSQLHttpClient::DoRequest(const std::string &method, const std::
 		}
 		// Connection was stale or broken — discard and retry with a fresh one
 		CloseConn(fd);
+		last_error = resp.error;
 	}
 	HttpResponse r;
-	r.error = "connection failed after retry";
+	r.error = "connection failed after retry: " + last_error;
 	return r;
 }
 
@@ -455,8 +457,22 @@ bool HttpSQLBodyStream::AdvanceChunk() {
 			if (line.empty()) {
 				break;
 			}
+			auto colon = line.find(':');
+			if (colon != std::string::npos) {
+				std::string key = line.substr(0, colon);
+				for (auto &c : key) {
+					c = (char)tolower((unsigned char)c);
+				}
+				if (key == "x-httpsql-error") {
+					auto start = line.find_first_not_of(" \t", colon + 1);
+					server_error_ = start == std::string::npos ? "server error" : line.substr(start);
+				}
+			}
 		}
 		finished_ = true;
+		if (!server_error_.empty()) {
+			error_ = server_error_;
+		}
 		return false;
 	}
 	return true;
@@ -677,6 +693,7 @@ HttpStreamingResponse HttpSQLHttpClient::DoStreamingPostOnFd(int fd, const std::
 HttpStreamingResponse HttpSQLHttpClient::PostStreaming(const std::string &path,
                                                        const std::string &body,
                                                        const HttpSQLInterruptCheck &interrupted) {
+	std::string last_error;
 	for (int attempt = 0; attempt < 2; attempt++) {
 		int fd = (attempt == 0) ? AcquireConn() : NewConn();
 		if (fd < 0) {
@@ -696,9 +713,10 @@ HttpStreamingResponse HttpSQLHttpClient::PostStreaming(const std::string &path,
 		}
 		// status_code == 0 means send/recv failed — connection was stale
 		CloseConn(fd);
+		last_error = resp.error;
 	}
 	HttpStreamingResponse r;
-	r.error = "connection failed after retry";
+	r.error = "connection failed after retry: " + last_error;
 	return r;
 }
 

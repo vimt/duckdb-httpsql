@@ -277,7 +277,11 @@ static int IPCGetNext(ArrowArrayStream *stream, ArrowArray *out) {
 }
 
 static const char *IPCGetLastError(ArrowArrayStream *stream) {
-	return static_cast<HttpSQLIPCState *>(stream->private_data)->last_error.c_str();
+	auto *state = static_cast<HttpSQLIPCState *>(stream->private_data);
+	if (state->stream && !state->stream->ServerError().empty()) {
+		return state->stream->ServerError().c_str();
+	}
+	return state->last_error.c_str();
 }
 
 static void IPCRelease(ArrowArrayStream *stream) {

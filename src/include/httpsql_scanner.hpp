@@ -7,13 +7,17 @@ namespace duckdb {
 
 class HttpSQLTableEntry;
 
+// One result column of a pushed-down aggregate, sent to the server as is: func "" is a GROUP BY key,
+// column "" only for count(*). The server returns the column as type (it converts each value and fails
+// the query when one does not fit), so the Arrow stream always decodes as the plan expects.
 struct AggOutputCol {
-	string sql_expr;
+	string func;
+	string column;
+	LogicalType type;
 };
 
 struct AggPushdown {
 	vector<AggOutputCol> output_cols;
-	vector<string> group_col_names;
 };
 
 struct HttpSQLBindData;
@@ -50,6 +54,9 @@ struct HttpSQLBindData : public ArrowScanFunctionData {
 	HttpSQLEqFilters agg_eq_filters;
 	// WHERE captured from parent LogicalFilter
 	string pre_filter_where;
+	// What translates of the filter DuckDB keeps directly above this scan (one spanning several columns, an
+	// OR of IN lists). DuckDB still applies that filter, so this only has to keep a superset of its rows.
+	string kept_filter_where;
 
 	// The context that bound this scan; its interrupt flag cancels the HTTP reads.
 	weak_ptr<ClientContext> context;
@@ -92,6 +99,27 @@ struct HttpSQLArg {
 	string value; // int/uint/float/bool as decimal text; str/blob as raw bytes
 };
 string HttpSQLWhereWithParams(const string &where, vector<HttpSQLArg> &args);
+
+class TableFilter;
+
+// How the scan hands a column filter to the server. The arrow scan does not re-apply pushed filters, so the
+// optimizer leaves a NONE filter to DuckDB and keeps a copy of a SUPERSET one above the scan.
+enum class HttpSQLFilterPushdown {
+	NONE,     // does not translate
+	EXACT,    // translates in full, or is only optional (DuckDB derived it; skipping it keeps a superset)
+	SUPERSET, // a required IN list too long to send goes out as [min, max]
+};
+HttpSQLFilterPushdown HttpSQLClassifyFilter(const string &col, const TableFilter &filter,
+                                            const HttpSQLFilterSettings &settings);
+// A filter expression DuckDB evaluates above the scan, as MySQL SQL that keeps a superset of its rows: parts
+// of an AND that do not translate are dropped, an OR or comparison that does not translate gives "".
+// column_name gives a column reference's quoted name, or "" for a reference it cannot place.
+string HttpSQLKeptFilterToSQL(const Expression &expr, const std::function<string(const Expression &)> &column_name,
+                              const HttpSQLFilterSettings &settings);
+
+// Types MySQL orders like DuckDB (strings only with httpsql_assume_binary_collation): MIN/MAX and ORDER BY
+// on other types are not pushed.
+bool HttpSQLHasPortableOrdering(const LogicalType &type, const HttpSQLFilterSettings &settings);
 
 // Build a SQL WHERE clause from a LogicalGet's table_filters before they are
 // invalidated by the agg-pushdown column rewrite.

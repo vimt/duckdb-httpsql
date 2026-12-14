@@ -183,6 +183,12 @@ struct FilterSQLOptions {
 	// runtime filters). The arrow scan does not re-apply pushed filters, so what MySQL returns must be a
 	// superset of the rows DuckDB would keep.
 	bool optional = false;
+	// Set when a required IN list too long to send went out as [min, max]: MySQL returns a superset, so
+	// DuckDB must apply the filter itself too (the optimizer keeps a copy above the scan).
+	bool *superset = nullptr;
+	// Names the column a reference stands for, when the expression spans several columns (a filter DuckDB
+	// keeps above the scan). Unset: every reference is the table filter's column `col`.
+	const std::function<string(const Expression &)> *column_name = nullptr;
 };
 
 HttpSQLFilterSettings HttpSQLGetFilterSettings(optional_ptr<ClientContext> context) {
@@ -202,14 +208,22 @@ HttpSQLFilterSettings HttpSQLGetFilterSettings(optional_ptr<ClientContext> conte
 
 static string TransformFilter(const string &col, const TableFilter &filter, const FilterSQLOptions &opts);
 
+static bool IsOptionalOnlyFilter(const TableFilter &filter);
+
+// An AND may skip optional children (DuckDB derived them; a superset stays correct); any other child that
+// does not translate fails the whole expression, the scan does not re-apply what it pushes.
 static string CreateExpression(const string &col, const vector<unique_ptr<TableFilter>> &filters,
                                const string &op, const FilterSQLOptions &opts) {
 	vector<string> parts;
 	for (auto &f : filters) {
 		auto s = TransformFilter(col, *f, opts);
-		if (!s.empty()) {
-			parts.push_back(s);
+		if (s.empty()) {
+			if (op == "AND" && (opts.optional || IsOptionalOnlyFilter(*f))) {
+				continue;
+			}
+			return "";
 		}
+		parts.push_back(s);
 	}
 	if (parts.empty()) {
 		return "";
@@ -294,6 +308,26 @@ static bool IsOptionalFilterWrapper(const Expression &expr) {
 	return fname == TableFilterOptionalFun::Name || fname == TableFilterSelectivityOptionalFun::Name;
 }
 
+// An optional filter, or an AND of them: a join runtime filter arrives as
+// "(optional: min AND optional: max) AND optional: IN/bloom". Skipping it keeps a superset.
+static bool IsOptionalOnly(const Expression &expr) {
+	if (IsOptionalFilterWrapper(expr)) {
+		return true;
+	}
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_CONJUNCTION ||
+	    expr.GetExpressionType() != ExpressionType::CONJUNCTION_AND) {
+		return false;
+	}
+	for (auto &child : expr.Cast<BoundConjunctionExpression>().GetChildren()) {
+		if (!IsOptionalOnly(*child)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static string ExprFilterToSQL(const Expression &expr, const string &col, const FilterSQLOptions &opts);
+
 static bool IsColumnRef(const Expression &expr) {
 	auto cls = expr.GetExpressionClass();
 	return cls == ExpressionClass::BOUND_REF || cls == ExpressionClass::BOUND_COLUMN_REF;
@@ -304,6 +338,10 @@ static bool IsColumnRef(const Expression &expr) {
 static string InListToSQL(const BoundOperatorExpression &in_expr, const string &col, const FilterSQLOptions &opts) {
 	auto &children = in_expr.GetChildren();
 	if (children.size() < 2 || !IsColumnRef(*children[0]) || !HasPortableLiteral(children[0]->GetReturnType(), opts)) {
+		return "";
+	}
+	string column = ExprFilterToSQL(*children[0], col, opts);
+	if (column.empty()) {
 		return "";
 	}
 	vector<Value> values;
@@ -318,21 +356,26 @@ static string InListToSQL(const BoundOperatorExpression &in_expr, const string &
 		values.push_back(v);
 	}
 	if (values.size() > opts.settings.max_in_list_size) {
-		if (!HasPortableOrdering(values[0].type(), opts)) {
+		// [min, max] keeps a superset of the rows. An optional filter may; a required one only when the
+		// caller asked to be told (opts.superset), so that DuckDB applies the IN itself as well.
+		if ((!opts.optional && !opts.superset) || !HasPortableOrdering(values[0].type(), opts)) {
 			return "";
+		}
+		if (!opts.optional) {
+			*opts.superset = true;
 		}
 		Value min_v = values[0], max_v = values[0];
 		for (auto &v : values) {
 			if (v < min_v) min_v = v;
 			if (v > max_v) max_v = v;
 		}
-		return "(" + col + " >= " + TransformConstant(min_v) + " AND " + col + " <= " + TransformConstant(max_v) + ")";
+		return "(" + column + " >= " + TransformConstant(min_v) + " AND " + column + " <= " + TransformConstant(max_v) + ")";
 	}
 	vector<string> parts;
 	for (auto &v : values) {
 		parts.push_back(TransformConstant(v));
 	}
-	return col + " IN (" + StringUtil::Join(parts, ",") + ")";
+	return column + " IN (" + StringUtil::Join(parts, ",") + ")";
 }
 
 // Convert an ExpressionFilter's expression tree to a SQL fragment.
@@ -342,7 +385,7 @@ static string ExprFilterToSQL(const Expression &expr, const string &col, const F
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::BOUND_COLUMN_REF:
 	case ExpressionClass::BOUND_REF:
-		return col;
+		return opts.column_name ? (*opts.column_name)(expr) : col;
 	case ExpressionClass::BOUND_CONSTANT:
 		return TransformConstant(expr.Cast<BoundConstantExpression>().GetValue());
 	case ExpressionClass::BOUND_FUNCTION: {
@@ -361,12 +404,11 @@ static string ExprFilterToSQL(const Expression &expr, const string &col, const F
 			}
 			auto &left_expr = BoundComparisonExpression::Left(func);
 			auto &right_expr = BoundComparisonExpression::Right(func);
-			if (opts.optional) {
-				bool need_ordering = et != ExpressionType::COMPARE_EQUAL;
-				if (!IsPortableOperand(left_expr, need_ordering, opts) ||
-				    !IsPortableOperand(right_expr, need_ordering, opts)) {
-					return "";
-				}
+			// Required filters too: the scan does not re-apply them, so MySQL must compare the same way.
+			bool need_ordering = et != ExpressionType::COMPARE_EQUAL;
+			if (!IsPortableOperand(left_expr, need_ordering, opts) ||
+			    !IsPortableOperand(right_expr, need_ordering, opts)) {
+				return "";
 			}
 			string left  = ExprFilterToSQL(left_expr, col, opts);
 			string right = ExprFilterToSQL(right_expr, col, opts);
@@ -403,7 +445,7 @@ static string ExprFilterToSQL(const Expression &expr, const string &col, const F
 			if (s.empty()) {
 				// An optional conjunct may be skipped: the rest of the AND still holds (a join publishes
 				// "IN (...) AND <prefix-range/bloom>" on one column, and only the IN translates).
-				if (is_and && (opts.optional || IsOptionalFilterWrapper(*child))) continue;
+				if (is_and && (opts.optional || IsOptionalOnly(*child))) continue;
 				return "";
 			}
 			parts.push_back(s);
@@ -476,6 +518,56 @@ static string TransformFilter(const string &col, const TableFilter &filter, cons
 	default:
 		return "";
 	}
+}
+
+static bool IsOptionalOnlyFilter(const TableFilter &filter) {
+	switch (filter.filter_type) {
+	case TableFilterType::LEGACY_OPTIONAL_FILTER:
+		return true;
+	case TableFilterType::LEGACY_CONJUNCTION_AND:
+		for (auto &child : filter.Cast<LegacyConjunctionAndFilter>().child_filters) {
+			if (!IsOptionalOnlyFilter(*child)) {
+				return false;
+			}
+		}
+		return true;
+	case TableFilterType::EXPRESSION_FILTER: {
+		auto &ef = filter.Cast<ExpressionFilter>();
+		return ef.expr && IsOptionalOnly(*ef.expr);
+	}
+	default:
+		return false;
+	}
+}
+
+HttpSQLFilterPushdown HttpSQLClassifyFilter(const string &col, const TableFilter &filter,
+                                            const HttpSQLFilterSettings &settings) {
+	if (IsOptionalOnlyFilter(filter)) {
+		return HttpSQLFilterPushdown::EXACT;
+	}
+	bool superset = false;
+	FilterSQLOptions opts;
+	opts.settings = settings;
+	opts.superset = &superset;
+	if (TransformFilter(col, filter, opts).empty()) {
+		return HttpSQLFilterPushdown::NONE;
+	}
+	return superset ? HttpSQLFilterPushdown::SUPERSET : HttpSQLFilterPushdown::EXACT;
+}
+
+string HttpSQLKeptFilterToSQL(const Expression &expr, const std::function<string(const Expression &)> &column_name,
+                              const HttpSQLFilterSettings &settings) {
+	FilterSQLOptions opts;
+	opts.settings = settings;
+	opts.optional = true;
+	opts.column_name = &column_name;
+	return ExprFilterToSQL(expr, "", opts);
+}
+
+bool HttpSQLHasPortableOrdering(const LogicalType &type, const HttpSQLFilterSettings &settings) {
+	FilterSQLOptions opts;
+	opts.settings = settings;
+	return HasPortableOrdering(type, opts);
 }
 
 // ─── eq_filters: equality values for server-side shard pruning ──────────────
@@ -642,7 +734,10 @@ string HttpSQLBuildWhereFromTableFilters(const TableFilterSet &filters, const ve
 		}
 		AddEqFilter(eq_filters, names[phys_col], entry.Filter(), opts);
 		string col_name = "`" + names[phys_col] + "`";
-		auto s = TransformFilter(col_name, entry.Filter(), opts);
+		bool superset = false; // the optimizer kept a copy of such a filter above the scan
+		FilterSQLOptions col_opts = opts;
+		col_opts.superset = &superset;
+		auto s = TransformFilter(col_name, entry.Filter(), col_opts);
 		if (!s.empty()) {
 			parts.push_back(s);
 		}
@@ -674,7 +769,10 @@ static string BuildWhereClause(const ArrowStreamParameters &parameters, const ve
 		}
 		AddEqFilter(&eq_filters, all_names[phys_col], filter, opts);
 		string col_name = "`" + all_names[phys_col] + "`";
-		auto s = TransformFilter(col_name, filter, opts);
+		bool superset = false; // the optimizer kept a copy of such a filter above the scan
+		FilterSQLOptions col_opts = opts;
+		col_opts.superset = &superset;
+		auto s = TransformFilter(col_name, filter, col_opts);
 		if (!s.empty()) {
 			parts.push_back(s);
 		}
@@ -773,6 +871,9 @@ static unique_ptr<ArrowArrayStreamWrapper> DoProduceStream(HttpSQLBindData &bind
 	} else {
 		where_clause = BuildWhereClause(parameters, bind.all_names, HttpSQLGetFilterSettings(bind.context.lock().get()),
 		                                eq_filters);
+		if (!bind.kept_filter_where.empty()) {
+			where_clause = where_clause.empty() ? bind.kept_filter_where : where_clause + " AND " + bind.kept_filter_where;
+		}
 	}
 
 	// ── Assemble JSON request body ─────────────────────────────────────────
@@ -822,24 +923,14 @@ static unique_ptr<ArrowArrayStreamWrapper> DoProduceStream(HttpSQLBindData &bind
 		yyjson_mut_obj_add_strcpy(jdoc, jroot, "order", bind.order_clause.c_str());
 	}
 	if (agg_mode) {
-		auto &pd = *bind.agg_pushdown;
-		string agg_select;
-		for (idx_t i = 0; i < pd.output_cols.size(); i++) {
-			if (i > 0) {
-				agg_select += ", ";
-			}
-			agg_select += pd.output_cols[i].sql_expr;
-		}
-		yyjson_mut_obj_add_strcpy(jdoc, jroot, "agg_select", agg_select.c_str());
-		if (!pd.group_col_names.empty()) {
-			string group_by;
-			for (idx_t i = 0; i < pd.group_col_names.size(); i++) {
-				if (i > 0) {
-					group_by += ", ";
-				}
-				group_by += pd.group_col_names[i];
-			}
-			yyjson_mut_obj_add_strcpy(jdoc, jroot, "agg_group_by", group_by.c_str());
+		yyjson_mut_val *jagg = yyjson_mut_arr(jdoc);
+		yyjson_mut_obj_add_val(jdoc, jroot, "aggregate", jagg);
+		for (auto &col : bind.agg_pushdown->output_cols) {
+			yyjson_mut_val *jcol = yyjson_mut_obj(jdoc);
+			yyjson_mut_obj_add_strcpy(jdoc, jcol, "func", col.func.c_str());
+			yyjson_mut_obj_add_strcpy(jdoc, jcol, "column", col.column.c_str());
+			yyjson_mut_obj_add_strcpy(jdoc, jcol, "type", col.type.ToString().c_str());
+			yyjson_mut_arr_append(jagg, jcol);
 		}
 	}
 

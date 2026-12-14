@@ -50,6 +50,9 @@ public:
 	// false, with LastError set, if more data follows or the connection dropped first.
 	bool FinishBody();
 	const std::string &LastError() const { return error_; }
+	// The error the server sent in the X-Httpsql-Error trailer when the query failed after the body
+	// had started; the real cause, whatever the Arrow reader made of the cut-short stream.
+	const std::string &ServerError() const { return server_error_; }
 
 private:
 	HttpSQLHttpClient *client_;
@@ -65,6 +68,7 @@ private:
 	int64_t content_remaining_ = -1; // bytes remaining total (content-length mode; -1 = unknown)
 	bool finished_ = false;
 	std::string error_;
+	std::string server_error_;
 
 	bool FillBuf();
 	bool ReadByte(char &c);
