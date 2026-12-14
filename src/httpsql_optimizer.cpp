@@ -49,7 +49,7 @@ static LogicalOperator &SkipProjections(LogicalOperator &op) {
 }
 
 static string WriteIdentifier(const string &col) {
-	return "`" + col + "`";
+	return HttpSQLQuoteIdentifier(col);
 }
 
 // Finds the physical column behind a binding by walking down through projections to the Get.
@@ -392,6 +392,8 @@ static column_binding_map_t<ColumnBinding> TryHandleAggregate(OptimizerExtension
 		if (col_ref.Binding().column_index >= col_ids.size()) return remap;
 		auto &ci = col_ids[col_ref.Binding().column_index];
 		if (ci.IsRowIdColumn() || ci.GetPrimaryIndex() >= get.names.size()) return remap;
+		// JSON: MySQL groups by value (1 and 1.0 are one group), DuckDB by text; merged groups cannot be split again.
+		if (col_ref.GetReturnType().HasAlias()) return remap;
 		group_infos.push_back({get.names[ci.GetPrimaryIndex()].GetIdentifierName(), col_ref.GetReturnType()});
 	}
 
@@ -561,7 +563,16 @@ static column_binding_map_t<ColumnBinding> TryHandleAggregate(OptimizerExtension
 			auto binding = ColumnBinding(agg.aggregate_index, ProjectionIndex(i));
 			auto new_type = agg.expressions[i]->GetReturnType();
 			auto &orig_type = agg_infos[i].orig_type;
-			auto ref = make_uniq<BoundColumnRefExpression>(new_type, binding);
+			unique_ptr<Expression> ref = make_uniq<BoundColumnRefExpression>(new_type, binding);
+			bool is_count = agg_infos[i].kind == AggKind::COUNT_STAR || agg_infos[i].kind == AggKind::COUNT_COL;
+			if (is_count && num_groups == 0) {
+				// No partial counts at all (conflicting shard keys leave no shard to ask): SUM gives NULL, COUNT is 0.
+				auto coalesce = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_COALESCE, new_type);
+				coalesce->GetChildrenMutable().push_back(std::move(ref));
+				coalesce->GetChildrenMutable().push_back(
+				    make_uniq<BoundConstantExpression>(Value::BIGINT(0).DefaultCastAs(new_type)));
+				ref = std::move(coalesce);
+			}
 			if (new_type != orig_type)
 				proj_exprs.push_back(BoundCastExpression::AddCastToType(input.context, std::move(ref), orig_type));
 			else
@@ -591,7 +602,9 @@ static void KeepUnpushableFiltersInDuckDB(ClientContext &context, unique_ptr<Log
 	}
 	if (op->type != LogicalOperatorType::LOGICAL_GET) return;
 	auto &get = op->Cast<LogicalGet>();
-	if (!IsHttpSQLScan(get) || !get.table_filters.HasFilters()) return;
+	if (!IsHttpSQLScan(get)) return;
+	get.bind_data->Cast<HttpSQLBindData>().filters_classified = true;
+	if (!get.table_filters.HasFilters()) return;
 
 	auto settings = HttpSQLGetFilterSettings(&context);
 	auto &col_ids = get.GetColumnIds();
@@ -635,6 +648,17 @@ static void KeepUnpushableFiltersInDuckDB(ClientContext &context, unique_ptr<Log
 //
 // DuckDB's IN clause rewriter turns an IN list of 5+ constants that it may evaluate for every row (the first
 // operand of an OR, say) into a MARK join with the constants; the filter then tests the join's mark column.
+static bool HasTableFilterOn(LogicalGet &get, const column_binding_set_t &columns) {
+	for (auto &binding : columns) {
+		for (auto &entry : get.table_filters) {
+			if (binding.table_index == get.table_index && entry.GetIndex().GetIndex() == binding.column_index.GetIndex()) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 static void PushKeptFiltersToScan(ClientContext &context, LogicalOperator &op) {
 	for (auto &child : op.children) {
 		PushKeptFiltersToScan(context, *child);
@@ -664,12 +688,12 @@ static void PushKeptFiltersToScan(ClientContext &context, LogicalOperator &op) {
 
 	auto settings = HttpSQLGetFilterSettings(&context);
 	auto &col_ids = get.GetColumnIds();
-	std::function<string(const Expression &)> column_name = [&](const Expression &expr) -> string {
+	HttpSQLColumnNameFun column_name = [&](const Expression &expr, bool exact) -> string {
 		if (expr.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) return "";
 		auto binding = expr.Cast<BoundColumnRefExpression>().Binding();
 		for (auto &in_list : in_lists) {
 			if (binding.table_index == in_list.first) {
-				auto s = HttpSQLKeptFilterToSQL(*in_list.second, column_name, settings);
+				auto s = HttpSQLKeptFilterToSQL(*in_list.second, column_name, settings, exact);
 				return s.empty() ? "" : "(" + s + ")";
 			}
 		}
@@ -682,10 +706,21 @@ static void PushKeptFiltersToScan(ClientContext &context, LogicalOperator &op) {
 	for (auto &expr : op.expressions) {
 		// A filter on one column is DuckDB's: it already went to the Get as a table filter (an OR of
 		// equalities as an optional IN) or could not; sending it again only repeats it.
+		// A mark column counts as the column its IN tests, so a lone long IN is DuckDB's too.
 		column_binding_set_t columns;
-		ExpressionIterator::VisitExpression<BoundColumnRefExpression>(
-		    *expr, [&](const BoundColumnRefExpression &ref) { columns.insert(ref.Binding()); });
-		if (columns.size() < 2 && in_lists.empty()) continue;
+		std::function<void(const Expression &)> collect = [&](const Expression &e) {
+			ExpressionIterator::VisitExpression<BoundColumnRefExpression>(e, [&](const BoundColumnRefExpression &ref) {
+				for (auto &in_list : in_lists) {
+					if (ref.Binding().table_index == in_list.first) {
+						collect(*in_list.second->Cast<BoundOperatorExpression>().GetChildren()[0]);
+						return;
+					}
+				}
+				columns.insert(ref.Binding());
+			});
+		};
+		collect(*expr);
+		if (columns.size() < 2 && (in_lists.empty() || HasTableFilterOn(get, columns))) continue;
 		auto s = HttpSQLKeptFilterToSQL(*expr, column_name, settings);
 		if (!s.empty()) parts.push_back(s);
 	}

@@ -486,7 +486,7 @@ bool HttpSQLBodyStream::FinishBody() {
 		return true;
 	}
 	if (is_chunked_ && chunk_remaining_ == 0 && !AdvanceChunk() && finished_) {
-		return true;
+		return error_.empty(); // the trailer may report a server error
 	}
 	if (!is_chunked_ && content_remaining_ <= 0) {
 		return true; // all Content-Length bytes read, or the body ends when the server closes

@@ -237,6 +237,13 @@ class StreamEndTest(HttpSQLTestCase):
         self.assertFalse(ok, out)
         self.assertIn("corrupt Arrow IPC message prefix", out)
 
+    def test_error_in_trailer_fails_even_after_arrow_eos(self):
+        srv = self.serve(self.query_routes(
+            lambda t: chunked_response(ipc_bytes(t), trailer=b"X-Httpsql-Error: shard 3 failed\r\n")))
+        ok, out = run_sql(srv.port, "SELECT id FROM p.s.orders;")
+        self.assertFalse(ok, out)
+        self.assertIn("shard 3 failed", out)
+
     def test_connection_reused_after_trailer(self):
         srv = self.serve(self.query_routes(
             lambda t: chunked_response(ipc_bytes(t), trailer=b"X-Checksum: abc\r\n")))
@@ -403,7 +410,7 @@ class EqFiltersTest(HttpSQLTestCase):
 
     def eq_filters(self, sql):
         def query(req):
-            if req.get("agg_select"):
+            if req.get("aggregate"):
                 return chunked_response(ipc_bytes(pa.table({"c": pa.array([0], pa.int64())})))
             return chunked_response(ipc_bytes(self.TABLE.select(req["columns"])))
 
@@ -424,6 +431,66 @@ class EqFiltersTest(HttpSQLTestCase):
 
     def test_aggregate_pushdown(self):
         self.assertEqual(self.eq_filters("SELECT count(*) FROM p.s.t WHERE tid = 'a';"), [{"tid": ["a"]}])
+
+
+class AggregateTest(HttpSQLTestCase):
+    T = {"name": "t", "columns": [col("k", "TINYINT"), col("n", "INTEGER")]}
+
+    def run_agg(self, sql, result):
+        srv = self.serve(simple_routes(["s"], {"s": [self.T]}, lambda req: chunked_response(ipc_bytes(result))))
+        ok, out = run_sql(srv.port, sql)
+        self.assertIn("aggregate", srv.queries()[0])
+        return ok, out
+
+    def test_count_without_partial_counts_is_zero(self):
+        # What the server sends when the shard keys conflict: no shard was asked, so there is no row.
+        empty = pa.table({"c": pa.array([], pa.int64()), "s": pa.array([], pa.int64())})
+        self.assertEqual(self.run_agg("SELECT count(*), sum(n) FROM p.s.t;", empty), (True, "0,NULL"))
+
+    def test_server_that_ignores_aggregate_fails(self):
+        ok, out = self.run_agg("SELECT max(k) FROM p.s.t;", pa.table({"__row": pa.array([1, 1], pa.int8())}))
+        self.assertFalse(ok, out)
+        self.assertIn("does not support", out)
+
+
+class WhereTest(HttpSQLTestCase):
+    """The WHERE the extension sends. The mock returns no rows; only the request matters."""
+
+    T = {"name": "t", "columns": [col("k", "INTEGER"), col("n", "INTEGER"), col("f", "DOUBLE"),
+                                  col("a`b", "BIGINT")]}
+    TABLE = pa.table({"k": pa.array([], pa.int32()), "n": pa.array([], pa.int32()), "f": pa.array([], pa.float64()),
+                      "a`b": pa.array([], pa.int64())})
+
+    def wheres(self, sql):
+        srv = self.serve(simple_routes(["s"], {"s": [self.T]},
+                                       lambda req: chunked_response(ipc_bytes(self.TABLE.select(req["columns"])))))
+        ok, out = run_sql(srv.port, sql)
+        self.assertTrue(ok, out)
+        return [q.get("where") for q in srv.queries()]
+
+    def test_comparison_operands_are_parenthesized(self):
+        self.assertEqual(self.wheres("SELECT k FROM p.s.t WHERE (k = 1) = (n = 2);"), ["(`k` = ?) = (`n` = ?)"])
+
+    def test_operand_is_not_widened(self):
+        # f is a DOUBLE and does not translate: dropping it is fine in a plain AND, not below IS NULL.
+        self.assertEqual(self.wheres("SELECT k FROM p.s.t WHERE (k = 2 AND f = 0.5) IS NULL;"), [None])
+        self.assertEqual(self.wheres("SELECT k FROM p.s.t WHERE (k = 2 AND f = 0.5) OR n = 3;"),
+                         ["(`n` = ? OR (`k` = ?))"])
+        in_list = "SET httpsql_max_in_list_size = 3; SELECT k FROM p.s.t WHERE (k IN (1, 3, 5, 7, 9)) = FALSE OR n = 3;"
+        self.assertEqual(self.wheres(in_list), [None])
+
+    def test_filter_without_the_extension_optimizer(self):
+        # Nobody moved the DOUBLE filter into DuckDB: an error, not unfiltered rows.
+        srv = self.serve(simple_routes(["s"], {"s": [self.T]},
+                                       lambda req: chunked_response(ipc_bytes(self.TABLE.select(req["columns"])))))
+        ok, out = run_sql(srv.port, "SET disabled_optimizers = 'extension'; SELECT k FROM p.s.t WHERE k > 1 AND f > 1;")
+        self.assertFalse(ok, out)
+        self.assertIn("extension's optimizer", out)
+        self.assertEqual(self.wheres("SET disabled_optimizers = 'extension'; SELECT k FROM p.s.t WHERE k > 1;"),
+                         ["`k` > ?"])
+
+    def test_backtick_in_column_name(self):
+        self.assertEqual(self.wheres('SELECT k FROM p.s.t WHERE "a`b" = 1;'), ["`a``b` = ?"])
 
 
 if __name__ == "__main__":

@@ -183,12 +183,19 @@ struct FilterSQLOptions {
 	// runtime filters). The arrow scan does not re-apply pushed filters, so what MySQL returns must be a
 	// superset of the rows DuckDB would keep.
 	bool optional = false;
+	// Below a comparison or IS [NOT] NULL: the fragment is an operand there, so its value must match
+	// DuckDB's on every row. A superset is not enough: "(a AND b) IS NULL" is not implied by "a IS NULL".
+	bool exact = false;
 	// Set when a required IN list too long to send went out as [min, max]: MySQL returns a superset, so
 	// DuckDB must apply the filter itself too (the optimizer keeps a copy above the scan).
 	bool *superset = nullptr;
 	// Names the column a reference stands for, when the expression spans several columns (a filter DuckDB
 	// keeps above the scan). Unset: every reference is the table filter's column `col`.
-	const std::function<string(const Expression &)> *column_name = nullptr;
+	const HttpSQLColumnNameFun *column_name = nullptr;
+
+	bool MayWiden() const {
+		return optional && !exact;
+	}
 };
 
 HttpSQLFilterSettings HttpSQLGetFilterSettings(optional_ptr<ClientContext> context) {
@@ -218,7 +225,7 @@ static string CreateExpression(const string &col, const vector<unique_ptr<TableF
 	for (auto &f : filters) {
 		auto s = TransformFilter(col, *f, opts);
 		if (s.empty()) {
-			if (op == "AND" && (opts.optional || IsOptionalOnlyFilter(*f))) {
+			if (op == "AND" && (opts.MayWiden() || IsOptionalOnlyFilter(*f))) {
 				continue;
 			}
 			return "";
@@ -267,7 +274,8 @@ static bool HasPortableLiteral(const LogicalType &type, const FilterSQLOptions &
 	if (type.HasAlias()) {
 		return false; // JSON is an aliased VARCHAR; MySQL compares a JSON column with a string as a JSON string
 	}
-	return HasPortableOrdering(type, opts) || type.id() == LogicalTypeId::VARCHAR || type.id() == LogicalTypeId::BOOLEAN;
+	return HasPortableOrdering(type, opts) || (type.id() == LogicalTypeId::VARCHAR && !opts.exact) ||
+	       type.id() == LogicalTypeId::BOOLEAN;
 }
 
 // A constant that renders as a MySQL literal with the same value: a NUL byte would cut the request's
@@ -308,14 +316,14 @@ static bool IsOptionalFilterWrapper(const Expression &expr) {
 	return fname == TableFilterOptionalFun::Name || fname == TableFilterSelectivityOptionalFun::Name;
 }
 
-// An optional filter, or an AND of them: a join runtime filter arrives as
-// "(optional: min AND optional: max) AND optional: IN/bloom". Skipping it keeps a superset.
+// An optional filter, or an AND/OR of them: a join runtime filter arrives as
+// "(optional: min AND optional: max) AND optional: IN/bloom", one for a CTE that several joins read as an OR
+// of those. Skipping it keeps a superset.
 static bool IsOptionalOnly(const Expression &expr) {
 	if (IsOptionalFilterWrapper(expr)) {
 		return true;
 	}
-	if (expr.GetExpressionClass() != ExpressionClass::BOUND_CONJUNCTION ||
-	    expr.GetExpressionType() != ExpressionType::CONJUNCTION_AND) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_CONJUNCTION) {
 		return false;
 	}
 	for (auto &child : expr.Cast<BoundConjunctionExpression>().GetChildren()) {
@@ -358,7 +366,7 @@ static string InListToSQL(const BoundOperatorExpression &in_expr, const string &
 	if (values.size() > opts.settings.max_in_list_size) {
 		// [min, max] keeps a superset of the rows. An optional filter may; a required one only when the
 		// caller asked to be told (opts.superset), so that DuckDB applies the IN itself as well.
-		if ((!opts.optional && !opts.superset) || !HasPortableOrdering(values[0].type(), opts)) {
+		if (opts.exact || (!opts.optional && !opts.superset) || !HasPortableOrdering(values[0].type(), opts)) {
 			return "";
 		}
 		if (!opts.optional) {
@@ -378,6 +386,18 @@ static string InListToSQL(const BoundOperatorExpression &in_expr, const string &
 	return column + " IN (" + StringUtil::Join(parts, ",") + ")";
 }
 
+// The operand of a comparison or IS [NOT] NULL: translated exactly, and in parentheses unless it is a column
+// or a constant ("(a = 1) = (b = 2)" without them reads as "((a = 1) = b) = 2").
+static string OperandToSQL(const Expression &expr, const string &col, const FilterSQLOptions &opts) {
+	FilterSQLOptions operand_opts = opts;
+	operand_opts.exact = true;
+	string s = ExprFilterToSQL(expr, col, operand_opts);
+	if (s.empty() || IsColumnRef(expr) || expr.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+		return s;
+	}
+	return "(" + s + ")";
+}
+
 // Convert an ExpressionFilter's expression tree to a SQL fragment.
 // The column is referenced inside the tree as BoundReferenceExpression(0);
 // we substitute the actual column name passed in `col`.
@@ -385,7 +405,7 @@ static string ExprFilterToSQL(const Expression &expr, const string &col, const F
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::BOUND_COLUMN_REF:
 	case ExpressionClass::BOUND_REF:
-		return opts.column_name ? (*opts.column_name)(expr) : col;
+		return opts.column_name ? (*opts.column_name)(expr, opts.exact) : col;
 	case ExpressionClass::BOUND_CONSTANT:
 		return TransformConstant(expr.Cast<BoundConstantExpression>().GetValue());
 	case ExpressionClass::BOUND_FUNCTION: {
@@ -410,8 +430,8 @@ static string ExprFilterToSQL(const Expression &expr, const string &col, const F
 			    !IsPortableOperand(right_expr, need_ordering, opts)) {
 				return "";
 			}
-			string left  = ExprFilterToSQL(left_expr, col, opts);
-			string right = ExprFilterToSQL(right_expr, col, opts);
+			string left  = OperandToSQL(left_expr, col, opts);
+			string right = OperandToSQL(right_expr, col, opts);
 			if (left.empty() || right.empty()) return "";
 			return left + " " + op + " " + right;
 		}
@@ -445,7 +465,7 @@ static string ExprFilterToSQL(const Expression &expr, const string &col, const F
 			if (s.empty()) {
 				// An optional conjunct may be skipped: the rest of the AND still holds (a join publishes
 				// "IN (...) AND <prefix-range/bloom>" on one column, and only the IN translates).
-				if (is_and && (opts.optional || IsOptionalOnly(*child))) continue;
+				if (is_and && (opts.MayWiden() || IsOptionalOnly(*child))) continue;
 				return "";
 			}
 			parts.push_back(s);
@@ -459,7 +479,7 @@ static string ExprFilterToSQL(const Expression &expr, const string &col, const F
 			return InListToSQL(op_expr, col, opts);
 		}
 		if (op_expr.GetChildren().size() == 1) {
-			string c = ExprFilterToSQL(*op_expr.GetChildren()[0], col, opts);
+			string c = OperandToSQL(*op_expr.GetChildren()[0], col, opts);
 			if (c.empty()) return "";
 			if (op_expr.GetExpressionType() == ExpressionType::OPERATOR_IS_NULL) return c + " IS NULL";
 			if (op_expr.GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL) return c + " IS NOT NULL";
@@ -555,11 +575,12 @@ HttpSQLFilterPushdown HttpSQLClassifyFilter(const string &col, const TableFilter
 	return superset ? HttpSQLFilterPushdown::SUPERSET : HttpSQLFilterPushdown::EXACT;
 }
 
-string HttpSQLKeptFilterToSQL(const Expression &expr, const std::function<string(const Expression &)> &column_name,
-                              const HttpSQLFilterSettings &settings) {
+string HttpSQLKeptFilterToSQL(const Expression &expr, const HttpSQLColumnNameFun &column_name,
+                              const HttpSQLFilterSettings &settings, bool exact) {
 	FilterSQLOptions opts;
 	opts.settings = settings;
 	opts.optional = true;
+	opts.exact = exact;
 	opts.column_name = &column_name;
 	return ExprFilterToSQL(expr, "", opts);
 }
@@ -568,6 +589,13 @@ bool HttpSQLHasPortableOrdering(const LogicalType &type, const HttpSQLFilterSett
 	FilterSQLOptions opts;
 	opts.settings = settings;
 	return HasPortableOrdering(type, opts);
+}
+
+string HttpSQLQuoteIdentifier(const string &name) {
+	if (name.find(ARG_BEGIN) != string::npos || name.find(ARG_END) != string::npos) {
+		throw InvalidInputException("httpsql: column names with control characters are not supported");
+	}
+	return "`" + StringUtil::Replace(name, "`", "``") + "`";
 }
 
 // ─── eq_filters: equality values for server-side shard pruning ──────────────
@@ -733,7 +761,7 @@ string HttpSQLBuildWhereFromTableFilters(const TableFilterSet &filters, const ve
 			continue;
 		}
 		AddEqFilter(eq_filters, names[phys_col], entry.Filter(), opts);
-		string col_name = "`" + names[phys_col] + "`";
+		string col_name = HttpSQLQuoteIdentifier(names[phys_col]);
 		bool superset = false; // the optimizer kept a copy of such a filter above the scan
 		FilterSQLOptions col_opts = opts;
 		col_opts.superset = &superset;
@@ -745,10 +773,33 @@ string HttpSQLBuildWhereFromTableFilters(const TableFilterSet &filters, const ve
 	return parts.empty() ? "" : StringUtil::Join(parts, " AND ");
 }
 
+// A column's filter while the query runs: what the optimizer left on the scan (all of it translates, see
+// KeepUnpushableFiltersInDuckDB) AND whatever joins published since. A conjunct that does not translate is
+// therefore a join's, which the join checks again; leave out that one alone, the others are still needed.
+static void AddRuntimeFilter(const Expression &expr, const string &col, const FilterSQLOptions &opts,
+                             bool filters_classified, vector<string> &parts) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION &&
+	    expr.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+		for (auto &child : expr.Cast<BoundConjunctionExpression>().GetChildren()) {
+			AddRuntimeFilter(*child, col, opts, filters_classified, parts);
+		}
+		return;
+	}
+	auto s = ExprFilterToSQL(expr, col, opts);
+	if (!s.empty()) {
+		parts.push_back(s);
+	} else if (!filters_classified && !IsOptionalOnly(expr)) {
+		throw InvalidInputException("httpsql: the filter on %s can only run in DuckDB, which needs the extension's "
+		                            "optimizer (disabled_optimizers contains 'extension')",
+		                            col);
+	}
+}
+
 // Build WHERE clause from ArrowStreamParameters::filters.
 // filter_to_col maps filter column index → physical schema column index.
 static string BuildWhereClause(const ArrowStreamParameters &parameters, const vector<string> &all_names,
-                               const HttpSQLFilterSettings &settings, HttpSQLEqFilters &eq_filters) {
+                               const HttpSQLFilterSettings &settings, bool filters_classified,
+                               HttpSQLEqFilters &eq_filters) {
 	FilterSQLOptions opts;
 	opts.settings = settings;
 	if (!parameters.filters || !parameters.filters->HasFilters()) {
@@ -768,10 +819,14 @@ static string BuildWhereClause(const ArrowStreamParameters &parameters, const ve
 			continue;
 		}
 		AddEqFilter(&eq_filters, all_names[phys_col], filter, opts);
-		string col_name = "`" + all_names[phys_col] + "`";
+		string col_name = HttpSQLQuoteIdentifier(all_names[phys_col]);
 		bool superset = false; // the optimizer kept a copy of such a filter above the scan
 		FilterSQLOptions col_opts = opts;
-		col_opts.superset = &superset;
+		col_opts.superset = filters_classified ? &superset : nullptr;
+		if (filter.filter_type == TableFilterType::EXPRESSION_FILTER && filter.Cast<ExpressionFilter>().expr) {
+			AddRuntimeFilter(*filter.Cast<ExpressionFilter>().expr, col_name, col_opts, filters_classified, parts);
+			continue;
+		}
 		auto s = TransformFilter(col_name, filter, col_opts);
 		if (!s.empty()) {
 			parts.push_back(s);
@@ -818,6 +873,12 @@ static bool SameArrowLayout(const ArrowSchema &actual, const ArrowSchema &expect
 // expected holds the bind-time schema's fields for the requested columns.
 static string CheckStreamSchema(const ArrowSchema &actual, const vector<const ArrowSchema *> &expected,
                                 bool check_names) {
+	// "__row" answers a request for no columns. For an aggregate it means the server predates the request's
+	// "aggregate" field and ignored it; a lone MIN/MAX(TINYINT) has the same type and would read it.
+	if (!check_names && actual.n_children == 1 && actual.children[0]->name &&
+	    string(actual.children[0]->name) == "__row") {
+		return "httpsql: the server does not support this version's aggregate requests";
+	}
 	if (actual.n_children != (int64_t)expected.size()) {
 		return StringUtil::Format("httpsql: server returned %d columns, expected %d", actual.n_children,
 		                          expected.size());
@@ -870,7 +931,7 @@ static unique_ptr<ArrowArrayStreamWrapper> DoProduceStream(HttpSQLBindData &bind
 		eq_filters = bind.agg_eq_filters;
 	} else {
 		where_clause = BuildWhereClause(parameters, bind.all_names, HttpSQLGetFilterSettings(bind.context.lock().get()),
-		                                eq_filters);
+		                                bind.filters_classified, eq_filters);
 		if (!bind.kept_filter_where.empty()) {
 			where_clause = where_clause.empty() ? bind.kept_filter_where : where_clause + " AND " + bind.kept_filter_where;
 		}

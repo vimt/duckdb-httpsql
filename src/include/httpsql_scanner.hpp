@@ -57,6 +57,9 @@ struct HttpSQLBindData : public ArrowScanFunctionData {
 	// What translates of the filter DuckDB keeps directly above this scan (one spanning several columns, an
 	// OR of IN lists). DuckDB still applies that filter, so this only has to keep a superset of its rows.
 	string kept_filter_where;
+	// Set once KeepUnpushableFiltersInDuckDB has run: every filter left on the scan translates. Without it
+	// (SET disabled_optimizers = 'extension') one that does not translate has nobody else to apply it.
+	bool filters_classified = false;
 
 	// The context that bound this scan; its interrupt flag cancels the HTTP reads.
 	weak_ptr<ClientContext> context;
@@ -113,9 +116,13 @@ HttpSQLFilterPushdown HttpSQLClassifyFilter(const string &col, const TableFilter
                                             const HttpSQLFilterSettings &settings);
 // A filter expression DuckDB evaluates above the scan, as MySQL SQL that keeps a superset of its rows: parts
 // of an AND that do not translate are dropped, an OR or comparison that does not translate gives "".
-// column_name gives a column reference's quoted name, or "" for a reference it cannot place.
-string HttpSQLKeptFilterToSQL(const Expression &expr, const std::function<string(const Expression &)> &column_name,
-                              const HttpSQLFilterSettings &settings);
+// column_name gives a column reference's quoted name, or "" for a reference it cannot place; its second
+// argument is `exact` at that reference. exact: the fragment's value must match DuckDB's on every row.
+using HttpSQLColumnNameFun = std::function<string(const Expression &, bool)>;
+string HttpSQLKeptFilterToSQL(const Expression &expr, const HttpSQLColumnNameFun &column_name,
+                              const HttpSQLFilterSettings &settings, bool exact = false);
+
+string HttpSQLQuoteIdentifier(const string &name);
 
 // Types MySQL orders like DuckDB (strings only with httpsql_assume_binary_collation): MIN/MAX and ORDER BY
 // on other types are not pushed.
